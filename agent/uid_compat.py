@@ -111,9 +111,46 @@ def never_raises(func):
     return wrapper
 
 
+AGENT_DIRECTORY = os.environ.get("AGENT_DIRECTORY", "/home/frappe/agent")
+
+
+def _configured_agent_identity() -> tuple[int, int] | None:
+    """The uid/gid the agent *runs as*, discovered without being the agent.
+
+    The reconciler runs from systemd as root, and root is not a meaningful
+    "host identity" -- granting root access to a directory root already owns
+    the world of achieves nothing, while the uid that actually needs the grant
+    (the agent's `frappe`) is left out. So when we are root we go and find out
+    who the agent is, rather than answering with ourselves.
+    """
+    try:
+        with open(os.path.join(AGENT_DIRECTORY, "config.json")) as handle:
+            user = json.load(handle).get("user")
+        if user:
+            entry = pwd.getpwnam(user)
+            return entry.pw_uid, entry.pw_gid
+    except (OSError, ValueError, KeyError):
+        pass
+    # Fall back to whoever owns the agent's own directory.
+    try:
+        info = os.stat(AGENT_DIRECTORY)
+        if info.st_uid != 0:
+            return info.st_uid, info.st_gid
+    except OSError:
+        pass
+    return None
+
+
 @functools.lru_cache(maxsize=1)
 def host_identity() -> tuple[int, int]:
-    """(uid, gid) the agent process runs as."""
+    """(uid, gid) the *agent* runs as, which is not always who is asking."""
+    override = os.environ.get("AGENT_HOST_UID")
+    if override:
+        return int(override), int(os.environ.get("AGENT_HOST_GID", override))
+    if os.geteuid() == 0:
+        configured = _configured_agent_identity()
+        if configured:
+            return configured
     return os.getuid(), os.getgid()
 
 

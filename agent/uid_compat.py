@@ -211,19 +211,115 @@ def share_path(path: str, recursive: bool = False) -> bool:
         command.append("-R")
     command += _acl_spec(default=False)
     command.append(path)
-    subprocess.run(command, check=True, capture_output=True)
+    _run_setfacl(command)
 
     # Default entries only apply to directories, and only affect things created
     # afterwards. Applied separately so a file argument does not fail the call.
-    directories = [path] if os.path.isdir(path) else []
-    if recursive and os.path.isdir(path):
-        default_command = [setfacl, "-R", *_acl_spec(default=True), path]
-        subprocess.run(default_command, check=True, capture_output=True)
-    elif directories:
-        subprocess.run(
-            [setfacl, *_acl_spec(default=True), path], check=True, capture_output=True
-        )
+    if os.path.isdir(path):
+        default_command = [setfacl]
+        if recursive:
+            default_command.append("-R")
+        default_command += _acl_spec(default=True)
+        default_command.append(path)
+        _run_setfacl(default_command)
     return True
+
+
+def _run_setfacl(command: list[str]) -> None:
+    """setfacl, escalating once if we do not own what we are fixing.
+
+    A default ACL is inherited by everything the *container* creates, but a new
+    file's mask is intersected with its mode, so a 0644 file comes out with
+    `mask::r--` and every named entry `#effective:r--` -- readable, not
+    writable. Lifting the mask afterwards needs ownership or privilege, and the
+    agent owns neither for a file the container just wrote. That is why
+    `Update Bench Configuration` still failed on
+    `config/redis-queue.conf` with the default ACL correctly in place.
+
+    Where the agent has passwordless sudo this recovers it. Where it does not,
+    the caller is expected to have arranged for the files to be agent-owned in
+    the first place (see `chown_to_host_suffix`), and this quietly gives up.
+    """
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode == 0:
+        return
+    stderr = (result.stderr or b"").decode(errors="replace")
+    if "Operation not permitted" not in stderr and "Permission denied" not in stderr:
+        raise subprocess.CalledProcessError(result.returncode, command, stderr=result.stderr)
+    escalated = subprocess.run(["sudo", "-n", *command], capture_output=True)
+    if escalated.returncode != 0:
+        _log(
+            "setfacl could not reach files owned by another uid and sudo is not "
+            f"available: {stderr.strip()[:200]}"
+        )
+
+
+def copy_out_run_args() -> str:
+    """`docker run` arguments for the two bench_init copy-out containers.
+
+    Empty on an aligned host, so the emitted command is exactly what it has
+    always been. On a misaligned host the copy runs as root so it can hand the
+    result to the agent -- see `copy_out_command`.
+    """
+    try:
+        return "" if is_aligned() else "--user 0:0 "
+    except Exception:  # noqa: BLE001 - must never break a deploy
+        return ""
+
+
+def copy_out_command(source: str, mount: str) -> str:
+    """The command those containers run.
+
+    Aligned host: the bare `cp` this has always been.
+    Misaligned host: the same `cp`, then a chown to the agent's uid, because the
+    agent has to *rewrite* some of what is copied -- `config/redis-queue.conf`
+    and `config/redis-cache.conf` get a fresh password on every
+    `Update Bench Configuration`. Leaving them owned by the container makes that
+    step fail with PermissionError, and the inherited ACL cannot rescue it: a
+    new file's mask is intersected with its mode, so a 0644 file arrives at
+    `mask::r--` with every named entry `#effective:r--`, and lifting that mask
+    needs ownership the agent does not have.
+
+    Ownership therefore goes to the party that modifies; the container reads and
+    writes through the named-user ACL entry, whose mask the agent -- now the
+    owner -- can lift.
+    """
+    try:
+        if is_aligned():
+            return f"cp -LR {source}/. {mount}"
+        host_uid, host_gid = host_identity()
+        return f'bash -c "cp -LR {source}/. {mount} && chown -R {host_uid}:{host_gid} {mount}"'
+    except Exception:  # noqa: BLE001
+        return f"cp -LR {source}/. {mount}"
+
+
+@never_raises
+def chown_to_host_suffix(target: str) -> str:
+    """Shell suffix that hands a container-written tree to the host's agent uid.
+
+    The agent has to *rewrite* some of what the bench image copies out --
+    `config/redis-queue.conf` and `config/redis-cache.conf` get a fresh redis
+    password on every `Update Bench Configuration`. If those files stay owned by
+    the container's uid, the agent can read them and nothing else, because it
+    can neither write them nor lift their ACL mask.
+
+    So the copy is chowned to the agent as it is made. Ownership then sits with
+    the party that needs to modify; the container gets its access from the
+    inherited named-user ACL entry, whose mask the agent -- now the owner -- is
+    free to lift.
+
+    Empty string on an aligned host, so the emitted command is unchanged there.
+    """
+    if is_aligned():
+        return ""
+    host_uid, host_gid = host_identity()
+    return f" && chown -R {host_uid}:{host_gid} {target}"
+
+
+@never_raises
+def container_root_args() -> str:
+    """`--user 0:0` when the copy has to be able to chown. Empty when aligned."""
+    return "" if is_aligned() else "--user 0:0 "
 
 
 def _chmod_fallback(path: str, recursive: bool) -> bool:

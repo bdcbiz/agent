@@ -117,8 +117,9 @@ class Server(Base):
         config_directory = os.path.join(bench_directory, "config")
         command = (
             "docker run --rm --net none "
+            f"{uid_compat.copy_out_run_args()}"
             f"-v {config_directory}:/home/frappe/frappe-bench/configmount "
-            f"{config['docker_image']} cp -LR config/. configmount"
+            f"{config['docker_image']} {uid_compat.copy_out_command('config', 'configmount')}"
         )
         self.execute(command, directory=bench_directory)
 
@@ -126,8 +127,9 @@ class Server(Base):
         # Copy sites directory from image to host system
         command = (
             "docker run --rm --net none "
+            f"{uid_compat.copy_out_run_args()}"
             f"-v {sites_directory}:/home/frappe/frappe-bench/sitesmount "
-            f"{config['docker_image']} cp -LR sites/. sitesmount"
+            f"{config['docker_image']} {uid_compat.copy_out_command('sites', 'sitesmount')}"
         )
         result = self.execute(command, directory=bench_directory)
 

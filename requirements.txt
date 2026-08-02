@@ -1,4 +1,8 @@
-boto3==1.18.0
+# 1.18.0 pulls botocore 1.21.x, which cannot be imported under python 3.12
+# (it still ships the pre-3.12 `imp`-era vendoring). Every server in this
+# estate runs 3.12, and every offsite backup goes to MinIO via endpoint_url,
+# which needs a modern client anyway.
+boto3==1.43.62
 certifi==2019.11.28
 chardet==3.0.4
 click==8.1.3

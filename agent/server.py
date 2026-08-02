@@ -13,10 +13,12 @@ from contextlib import suppress
 from datetime import datetime
 from urllib.parse import urlparse
 
+import psutil
 from jinja2 import Environment, PackageLoader
 from passlib.hash import pbkdf2_sha256 as pbkdf2
 from peewee import MySQLDatabase
 
+from agent import uid_compat
 from agent.application_storage_analyzer import (
     analyze_benches_structure,
     format_size,
@@ -98,6 +100,12 @@ class Server(Base):
         for directory in directories:
             os.mkdir(os.path.join(bench_directory, directory))
 
+        # Before anything is written into them. On a host whose frappe is uid
+        # 1000 this returns immediately and the directories are left exactly as
+        # they were; elsewhere it installs the default ACLs that let the
+        # container's uid write into the bind mounts below. uid_compat.py.
+        uid_compat.share_path(bench_directory, recursive=True)
+
         bench_config_file = os.path.join(bench_directory, "config.json")
         with open(bench_config_file, "w") as f:
             json.dump(config, f, indent=1, sort_keys=True)
@@ -121,7 +129,13 @@ class Server(Base):
             f"-v {sites_directory}:/home/frappe/frappe-bench/sitesmount "
             f"{config['docker_image']} cp -LR sites/. sitesmount"
         )
-        return self.execute(command, directory=bench_directory)
+        result = self.execute(command, directory=bench_directory)
+
+        # Both `cp -LR` runs above wrote as the *container's* uid. Re-assert
+        # shared access so the agent can still manage what the container just
+        # created. No-op on an aligned host.
+        uid_compat.share_path(bench_directory, recursive=True)
+        return result
 
     def dump(self):
         return {
@@ -861,6 +875,22 @@ class Server(Base):
     def get_running_bench_containers(self) -> list[str]:
         """Get the actual containers skipping the `Server.benches` property"""
         return self.execute("docker ps --format '{{.Names}}'")["output"].split("\n")
+
+    def get_listening_ports(self) -> list[int]:
+        """Every TCP port in LISTEN on this host, whoever owns it.
+
+        Press allocates a bench port offset from its own Bench rows, so it is blind
+        to anything it did not install - a native bench's redis on 11000/13000, say.
+        This is how it finds out. Reported for the whole host, not just the agent's
+        benches, because a collision does not care who bound the port first.
+        """
+        return sorted(
+            {
+                connection.laddr.port
+                for connection in psutil.net_connections(kind="tcp")
+                if connection.status == psutil.CONN_LISTEN and connection.laddr
+            }
+        )
 
     @property
     def job_record(self):

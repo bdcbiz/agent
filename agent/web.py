@@ -269,6 +269,11 @@ def get_running_benches():
     return {"benches": Server().get_running_bench_containers()}
 
 
+@application.route("/server/used-ports", methods=["GET"])
+def get_used_ports():
+    return {"ports": Server().get_listening_ports()}
+
+
 @application.route("/server/force-remove-all-benches", methods=["POST"])
 def force_remove_all_benches():
     job = Server().force_remove_all_benches()

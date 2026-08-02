@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from agent import uid_compat
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
@@ -268,6 +269,34 @@ class Bench(Base):
     def get_random_string(self, length):
         return "".join(choices(string.ascii_letters + string.digits, k=length))
 
+    def _mariadb_root_execute(self, query, mariadb_root_password):
+        """Run one root statement against this bench's database server.
+
+        Deliberately `docker_execute`, not `execute`. The bench container is the
+        only vantage point that is correct on every topology:
+
+        * `self.host` comes from this bench's `common_site_config.json`, which is
+          the address the *container* uses for all normal site traffic. If it is
+          not reachable from inside the container the bench is already broken, so
+          running admin statements from there can never be worse than running
+          them from the host -- and it removes the requirement that the bare host
+          also have line-of-sight to the database server and a mysql client
+          installed.
+        * MariaDB scopes users and grants by the *source* of the connection.
+          From the host, a one-box branch pointing at the docker bridge
+          (`172.17.0.1`) is reverse-resolved to the box's own hostname and
+          matched as its LAN address, so the deploy needs a bespoke
+          `root@'192.168.1.x'` grant invented per branch. From inside the
+          container the source is `172.17.0.x` with no reverse entry, so it
+          matches a plain `root@'172.%'` on every single-box branch, and the
+          per-branch grant disappears.
+
+        Same statement, same credentials, one mechanism, correct on both a
+        one-box branch and a split app/database topology.
+        """
+        command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
+        return self.docker_execute(command)
+
     def create_mariadb_user(self, site, mariadb_root_password, database=None):
         database = database or self.get_database_name(site)
         user = f"{database}_limited"
@@ -281,8 +310,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
-            self.execute(command)
+            self._mariadb_root_execute(query, mariadb_root_password)
         return database, user, password
 
     def drop_mariadb_user(self, site, mariadb_root_password, database=None):
@@ -294,8 +322,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
-            self.execute(command)
+            self._mariadb_root_execute(query, mariadb_root_password)
 
     def fetch_monitor_data(self):
         lines = []
@@ -845,6 +872,12 @@ class Bench(Base):
 
             command = (
                 "docker run -d --init -u frappe "
+                # Empty string on any host whose `frappe` is uid 1000, which is
+                # every Frappe-Cloud-provisioned node. On an adopted box where
+                # uid 1000 was already taken, this adds the host's frappe group
+                # as a supplementary group so the container can reach
+                # group-readable host files. See agent/uid_compat.py.
+                f"{uid_compat.container_user_args() or ''}"
                 f"--restart always --hostname {self.name} "
                 "--security-opt seccomp=unconfined "
                 f"-p 127.0.0.1:{self.bench_config['web_port']}:8000 "
@@ -999,12 +1032,16 @@ class Bench(Base):
 
         os.rename(self.bench_config_file, self.bench_config_file + ".bak")
 
+        # Same 0600-from-NamedTemporaryFile problem as base.set_config; see the
+        # note there and agent/uid_compat.py.
         try:
             shutil.copy2(temp_file.name, self.bench_config_file)
             os.remove(temp_file.name)
         except Exception as e:
             os.rename(self.bench_config_file + ".bak", self.bench_config_file)
             raise e
+
+        uid_compat.share_path(self.bench_config_file)
 
     @job("Patch App")
     def patch_app(

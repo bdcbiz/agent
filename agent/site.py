@@ -130,7 +130,16 @@ class Site(Base):
         )
         try:
             return self.bench_execute(
+                # `--mariadb-user-host-login-scope %` matches what bench_new_site
+                # already gets via --no-mariadb-socket. Without it frappe's
+                # DbManager falls back to SELECT USER() and scopes the site's
+                # grant to whatever host the bootstrap connection happened to
+                # look like at that instant, which is not necessarily the host
+                # the site connects from afterwards. Restore is the path most
+                # likely to run on a different server than where the site was
+                # created, so it is the one that must not guess.
                 "--force restore "
+                f"--mariadb-user-host-login-scope % "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
                 f"--admin-password {admin_password} "
@@ -296,7 +305,10 @@ class Site(Base):
         )
         try:
             return self.bench_execute(
+                # See the note in restore_site: same auto-detected grant host,
+                # same fix.
                 f"reinstall --yes "
+                f"--mariadb-user-host-login-scope % "
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
                 f"--admin-password {admin_password}"
@@ -649,20 +661,21 @@ class Site(Base):
                 offsite["path"],
             )
             region = auth.get("REGION")
+            # Press already sends ENDPOINT_URL (agent.py:2012) but this client
+            # never read it, so every upload went to real AWS regardless of the
+            # configured bucket — MinIO keys against Amazon, InvalidAccessKeyId.
+            endpoint_url = auth.get("ENDPOINT_URL")
 
+            client_kwargs = {
+                "aws_access_key_id": auth["ACCESS_KEY"],
+                "aws_secret_access_key": auth["SECRET_KEY"],
+            }
             if region:
-                s3 = boto3.client(
-                    "s3",
-                    aws_access_key_id=auth["ACCESS_KEY"],
-                    aws_secret_access_key=auth["SECRET_KEY"],
-                    region_name=region,
-                )
-            else:
-                s3 = boto3.client(
-                    "s3",
-                    aws_access_key_id=auth["ACCESS_KEY"],
-                    aws_secret_access_key=auth["SECRET_KEY"],
-                )
+                client_kwargs["region_name"] = region
+            if endpoint_url:
+                client_kwargs["endpoint_url"] = endpoint_url
+
+            s3 = boto3.client("s3", **client_kwargs)
 
             for backup_file in backup_files.values():
                 file_name = backup_file["file"].split(os.sep)[-1]

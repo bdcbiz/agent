@@ -836,20 +836,21 @@ WHERE `schema` IN (
             offsite["path"],
         )
         region = auth.get("REGION")
+        # Press already sends ENDPOINT_URL (agent.py:2012) but this client
+        # never read it, so every upload went to real AWS regardless of the
+        # configured bucket — MinIO keys against Amazon, InvalidAccessKeyId.
+        endpoint_url = auth.get("ENDPOINT_URL")
 
+        client_kwargs = {
+            "aws_access_key_id": auth["ACCESS_KEY"],
+            "aws_secret_access_key": auth["SECRET_KEY"],
+        }
         if region:
-            s3 = boto3.client(
-                "s3",
-                aws_access_key_id=auth["ACCESS_KEY"],
-                aws_secret_access_key=auth["SECRET_KEY"],
-                region_name=region,
-            )
-        else:
-            s3 = boto3.client(
-                "s3",
-                aws_access_key_id=auth["ACCESS_KEY"],
-                aws_secret_access_key=auth["SECRET_KEY"],
-            )
+            client_kwargs["region_name"] = region
+        if endpoint_url:
+            client_kwargs["endpoint_url"] = endpoint_url
+
+        s3 = boto3.client("s3", **client_kwargs)
 
         tmp_folder = get_tmp_folder_path()
         for binlog in binlogs:

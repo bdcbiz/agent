@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import filelock
 import redis
 
+from agent import uid_compat
 from agent.exceptions import AgentException
 from agent.job import connection
 from agent.utils import get_execution_result
@@ -254,6 +255,13 @@ class Base:
         except Exception as e:
             os.rename(self.config_file + ".bak", self.config_file)
             raise e
+
+        # `copy2` carries the temp file's mode across, and NamedTemporaryFile is
+        # 0600 by construction -- which is exactly what makes a bench container
+        # running under a different uid unable to read common_site_config.json.
+        # Restore shared access every time the file is rewritten. No-op on a
+        # host whose frappe is uid 1000. See agent/uid_compat.py.
+        uid_compat.share_path(self.config_file)
 
         if release_lock and self._config_file_lock:
             self._config_file_lock.release()

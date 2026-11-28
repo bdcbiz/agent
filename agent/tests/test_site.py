@@ -7,6 +7,7 @@ import shutil
 import string
 import unittest
 import warnings
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -228,6 +229,28 @@ class TestSite(unittest.TestCase):
             server = Server()
         server.benches_directory = self.benches_directory
         return Bench(self.bench_name, server)
+
+    def test_db_client_command_gets_password_from_env_not_from_its_command_line(self):
+        site_name = "db.site.test"
+        self._create_test_site(site_name)
+        config = {"db_name": "_a1", "db_password": "fake-db-password", "db_host": "db", "db_port": 3306}
+        with patch.object(Site, "config", new=config):
+            site = Site(site_name, self._get_test_bench())
+        option_files = []
+
+        def execute(command, executable=None, env=None):
+            with open(os.path.join(env["HOME"], ".my.cnf")) as option_file:
+                option_files.append(option_file.read())
+            return {"output": "tabUser"}
+
+        with ExitStack() as stack:
+            mock_execute = stack.enter_context(patch.object(Site, "execute", side_effect=execute))
+            stack.enter_context(patch("agent.site.db_client_cli", return_value="mariadb"))
+            self.assertEqual(site.tables, ["tabUser"])
+        command = mock_execute.call_args.args[0]
+        self.assertNotIn("fake-db-password", command)
+        self.assertNotIn(" -p", command)
+        self.assertEqual(option_files, ['[client]\npassword="fake-db-password"\n'])
 
     def _render_bench_nginx(self, cors_origins, standalone=False):
         output_file = os.path.join(self.test_dir, "nginx.conf")

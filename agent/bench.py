@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import string
 import tempfile
@@ -26,8 +27,24 @@ from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import job, step
+from agent.mariadb_client import password_env
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
+
+# Keep the fleet's container-side database vantage without putting either the
+# root password or SQL (which can contain a generated password) in command argv.
+# Only stdin carries the private option file and statement. Native client output
+# and exit status retain their usual Base/Job handling.
+_MARIADB_ROOT_RUNNER = """import json, os, subprocess, sys, tempfile
+payload = json.load(sys.stdin)
+with tempfile.TemporaryDirectory(prefix="agent-mariadb-") as home:
+    path = os.path.join(home, ".my.cnf")
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as option_file:
+        option_file.write(payload["option_file"])
+    result = subprocess.run(payload["argv"], input=payload["query"], text=True,
+                            env={**os.environ, "HOME": home})
+sys.exit(result.returncode)
+"""
 
 if TYPE_CHECKING:
     from agent.server import Server
@@ -167,12 +184,13 @@ class Bench(Base):
                 traceback.print_exc()
         return analytics
 
-    def execute(self, command, input=None, non_zero_throw=True):
+    def execute(self, command, input=None, non_zero_throw=True, env=None):
         return super().execute(
             command,
             directory=self.directory,
             input=input,
             non_zero_throw=non_zero_throw,
+            env=env,
         )
 
     def docker_execute(
@@ -294,8 +312,16 @@ class Bench(Base):
         Same statement, same credentials, one mechanism, correct on both a
         one-box branch and a split app/database topology.
         """
-        command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
-        return self.docker_execute(command)
+        with password_env(mariadb_root_password) as env:
+            with open(os.path.join(env["HOME"], ".my.cnf")) as option_file:
+                payload = json.dumps(
+                    {
+                        "option_file": option_file.read(),
+                        "query": query,
+                        "argv": ["mysql", "-h", str(self.host), "-P", str(self.db_port), "-uroot"],
+                    }
+                )
+            return self.docker_execute("python3 -c " + shlex.quote(_MARIADB_ROOT_RUNNER), input=payload)
 
     def create_mariadb_user(self, site, mariadb_root_password, database=None):
         database = database or self.get_database_name(site)

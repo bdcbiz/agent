@@ -1,0 +1,93 @@
+"""Freshness gate for the Agent's in-place table recovery."""
+
+import gzip
+import json
+import re
+import time
+from pathlib import Path
+
+
+class RecoveryRefused(RuntimeError):
+    pass
+
+
+def window_name(update_id):
+    if not isinstance(update_id, str) or not re.fullmatch(r"[0-9a-f]{32}", update_id):
+        raise RecoveryRefused("In-place recovery refused: missing or invalid update ID")
+    return update_id
+
+
+def archive(site_dir, update_id):
+    """Move the previous window's inputs aside before taking a new baseline."""
+    site_dir = Path(site_dir)
+    root = site_dir / ".migrate-archive"
+    root.mkdir(mode=0o700, exist_ok=True)
+    target = root / window_name(update_id)
+    target.mkdir(mode=0o700)
+    for name in (".migrate", "previous_tables.json", "touched_tables.json"):
+        source = site_dir / name
+        if source.exists() or source.is_symlink():
+            source.rename(target / name)
+    return target
+
+
+def check(site_dir, started_ns, *, verify_payload=False):
+    """Fail closed before any site on the bench is restored."""
+    site_dir = Path(site_dir)
+    if type(started_ns) is not int or not 0 < started_ns <= time.time_ns():
+        raise RecoveryRefused("In-place recovery refused: invalid update start")
+    directory = site_dir / ".migrate"
+
+    def fresh(path):
+        if path.is_symlink() or not path.is_file():
+            raise RecoveryRefused("In-place recovery refused: missing baseline file")
+        stat = path.stat()
+        if stat.st_size == 0 or stat.st_mtime_ns < started_ns:
+            raise RecoveryRefused("In-place recovery refused: empty or stale baseline file")
+
+    try:
+        previous = site_dir / "previous_tables.json"
+        fresh(previous)
+        tables = json.loads(previous.read_bytes())
+        if (not isinstance(tables, list) or not tables
+                or any(not isinstance(table, str) or not re.fullmatch(r"[\w .-]+", table)
+                       for table in tables)
+                or len(tables) != len(set(tables))):
+            raise RecoveryRefused("In-place recovery refused: invalid previous table list")
+        if not directory.is_dir() or directory.is_symlink():
+            raise RecoveryRefused("In-place recovery refused: missing snapshot directory")
+        expected = {table + ".sql.gz" for table in tables}
+        if {entry.name for entry in directory.iterdir()} != expected:
+            raise RecoveryRefused("In-place recovery refused: snapshot inventory mismatch")
+        for name in expected:
+            path = directory / name
+            fresh(path)
+            if verify_payload:
+                with gzip.open(path, "rb") as snapshot:
+                    while snapshot.read(1024 * 1024):
+                        pass
+    except (OSError, ValueError, EOFError) as error:
+        raise RecoveryRefused("In-place recovery refused: unreadable baseline") from error
+    return tables
+
+
+def start(site_dir, update_id):
+    """Write the Agent clock anchor before archiving or copying any inputs."""
+    site_dir = Path(site_dir)
+    window = site_dir / f".migrate-window-{window_name(update_id)}"
+    with window.open("x") as stream:
+        json.dump(time.time_ns(), stream)
+    archive(site_dir, update_id)
+    (site_dir / ".migrate").mkdir(mode=0o700)
+
+
+def validate(site_dir, update_id, *, verify_payload=False):
+    site_dir = Path(site_dir)
+    try:
+        window = site_dir / f".migrate-window-{window_name(update_id)}"
+        if window.is_symlink():
+            raise RecoveryRefused("In-place recovery refused: invalid update receipt")
+        anchor = json.loads(window.read_bytes())
+    except (OSError, ValueError, EOFError) as error:
+        raise RecoveryRefused("In-place recovery refused: missing or invalid update receipt") from error
+    return check(site_dir, anchor, verify_payload=verify_payload)

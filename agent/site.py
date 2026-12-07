@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import tarfile
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from shlex import quote
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -741,6 +743,73 @@ class Site(Base):
             )
             data["tables"][table] = output
         return data
+
+    def _inplace_db(self, cli, args, input_file=None, output=subprocess.PIPE):
+        command = [
+            cli, "--protocol=tcp", "--host", self.host, "--port", str(self.db_port),
+            "--user", self.user, *args,
+        ]
+        result = subprocess.run(
+            command, env={**os.environ, "MYSQL_PWD": self.password},
+            stdin=input_file, stdout=output, stderr=subprocess.DEVNULL,
+        )
+        if result.returncode:
+            raise RuntimeError("In-place recovery database command failed")
+        return result.stdout
+
+    def _inplace_inventory(self):
+        rows = self._inplace_db(
+            db_client_cli(), ["-NB", "--execute", "SHOW FULL TABLES", "--", self.database]
+        )
+        return dict(row.split("\t") for row in rows.decode().splitlines())
+
+    @step("Prepare In Place Recovery Baseline")
+    def backup_inplace_tables(self):
+        tables = list(self._inplace_inventory())
+        for table in tables:
+            if not re.fullmatch(r"[\w .-]+", table):
+                raise RuntimeError("Unsupported table name in in-place recovery baseline")
+            path = Path(self.backup_directory) / (table + ".sql.gz")
+            with gzip.open(path, "xb") as snapshot:
+                command = [
+                    db_dump_cli(), "--protocol=tcp", "--host", self.host, "--port",
+                    str(self.db_port), "--user", self.user, "--single-transaction",
+                    "--quick", "--skip-lock-tables", "--hex-blob", "--", self.database, table,
+                ]
+                with subprocess.Popen(
+                    command, env={**os.environ, "MYSQL_PWD": self.password},
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                ) as dump:
+                    shutil.copyfileobj(dump.stdout, snapshot)
+                    if dump.wait():
+                        raise RuntimeError("In-place table snapshot failed")
+        with Path(self.previous_tables_file).open("x") as inventory:
+            json.dump(tables, inventory)
+
+    def restore_inplace_tables(self, tables):
+        inventory = self._inplace_inventory()
+        for name in set(inventory) - set(tables):
+            identifier = "`" + name.replace("`", "``") + "`"
+            kind = {"BASE TABLE": "TABLE", "VIEW": "VIEW", "SEQUENCE": "SEQUENCE"}[inventory[name]]
+            self._inplace_db(db_client_cli(), [
+                "--execute", f"SET FOREIGN_KEY_CHECKS=0; DROP {kind} {identifier}", "--", self.database,
+            ])
+        for table in tables:
+            path = Path(self.backup_directory) / (table + ".sql.gz")
+            with gzip.open(path, "rb") as snapshot:
+                command = [
+                    db_client_cli(), "--protocol=tcp", "--host", self.host, "--port",
+                    str(self.db_port), "--user", self.user, "--binary-mode", "--local-infile=0",
+                    "--", self.database,
+                ]
+                with subprocess.Popen(
+                    command, env={**os.environ, "MYSQL_PWD": self.password},
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ) as restore:
+                    shutil.copyfileobj(snapshot, restore.stdin)
+                    restore.stdin.close()
+                    if restore.wait():
+                        raise RuntimeError("In-place table restore failed")
 
     @step("Run App Specific Scripts")
     def run_app_scripts(self, scripts: dict[str, str]):

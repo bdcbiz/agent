@@ -658,42 +658,11 @@ class Server(Base):
     def update_site_recover_migrate_job(
         self, name, source, target, activate, rollback_scripts, restore_touched_tables
     ):
-        source = Bench(source, self)
-        target = Bench(target, self)
-
-        site = Site(name, source)
-        self.move_site(site, target)
-
-        source.setup_nginx()
-        target.setup_nginx_target()
-        self.reload_nginx()
-
-        site = Site(name, target)
-        if restore_touched_tables:
-            site.restore_touched_tables()
-
-        if rollback_scripts:
-            site.run_app_scripts(rollback_scripts)
-
-        if activate:
-            site.disable_maintenance_mode()
+        raise RuntimeError("Legacy Site Update recovery is disabled")
 
     @job("Recover Failed Site Pull", priority="high")
     def update_site_recover_pull_job(self, name, source, target, activate):
-        source = Bench(source, self)
-        target = Bench(target, self)
-
-        site = Site(name, source)
-        self.move_site(site, target)
-
-        source.setup_nginx()
-        target.setup_nginx_target()
-        self.reload_nginx()
-
-        site = Site(name, target)
-
-        if activate:
-            site.disable_maintenance_mode()
+        raise RuntimeError("Legacy Site Update recovery is disabled")
 
     @job("Move Site to Bench")
     def move_site_to_bench(self, name, source, target, deactivate, activate, skip_failing_patches):
@@ -727,8 +696,7 @@ class Server(Base):
 
     @job("Recover Failed Site Update", priority="high")
     def update_site_recover_job(self, name, bench):
-        site = self.benches[bench].sites[name]
-        site.disable_maintenance_mode()
+        raise RuntimeError("Legacy Site Update recovery is disabled")
 
     @step("Move Site")
     def move_site(self, site, target):
@@ -1314,8 +1282,32 @@ class Server(Base):
         environment = Environment(**options)
         template = environment.get_template(template)
 
-        with open(outfile, "w") as f:
-            f.write(template.render(**context))
+        rendered = template.render(**context)
+        output_directory = os.path.dirname(outfile) or "."
+        output_mode = (
+            os.stat(outfile).st_mode & 0o777
+            if os.path.exists(outfile)
+            else 0o644
+        )
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=output_directory,
+                prefix=f".{os.path.basename(outfile)}.",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = temporary_file.name
+                temporary_file.write(rendered)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            os.chmod(temporary_path, output_mode)
+            os.replace(temporary_path, outfile)
+            temporary_path = None
+        finally:
+            if temporary_path is not None:
+                with suppress(FileNotFoundError):
+                    os.unlink(temporary_path)
 
     def _update_supervisor(self):
         self.execute("sudo supervisorctl reread")

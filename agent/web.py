@@ -32,6 +32,7 @@ from agent.nginx_reload_manager import NginxReloadManager
 from agent.nginx_reload_manager import ReloadStatus as NginxReloadStatus
 from agent.proxy import Proxy
 from agent.proxysql import ProxySQL
+from agent.inplace_receipt import ReceiptRefused, validate_request
 from agent.server import Server
 from agent.snapshot_recovery import SnapshotRecovery
 from agent.ssh import SSHProxy
@@ -982,16 +983,7 @@ def update_site_pull(bench, site):
 )
 @validate_bench_and_site
 def update_site_recover_migrate(bench, site):
-    data = request.json
-    job = Server().update_site_recover_migrate_job(
-        site,
-        bench,
-        data["target"],
-        data.get("activate", True),
-        data.get("rollback_scripts", {}),
-        data.get("restore_touched_tables", True),
-    )
-    return {"job": job}
+    return {"message": "Legacy Site Update recovery is disabled"}, 409
 
 
 @application.route(
@@ -1000,9 +992,7 @@ def update_site_recover_migrate(bench, site):
 )
 @validate_bench_and_site
 def restore_site_tables(bench, site):
-    data = request.json
-    job = Server().benches[bench].sites[site].restore_site_tables_job(data.get("activate", True))
-    return {"job": job}
+    return {"message": "Legacy Site Update recovery is disabled"}, 409
 
 
 @application.route(
@@ -1011,9 +1001,7 @@ def restore_site_tables(bench, site):
 )
 @validate_bench_and_site
 def update_site_recover_pull(bench, site):
-    data = request.json
-    job = Server().update_site_recover_pull_job(site, bench, data["target"], data.get("activate", True))
-    return {"job": job}
+    return {"message": "Legacy Site Update recovery is disabled"}, 409
 
 
 @application.route(
@@ -1022,8 +1010,7 @@ def update_site_recover_pull(bench, site):
 )
 @validate_bench_and_site
 def update_site_recover(bench, site):
-    job = Server().update_site_recover_job(site, bench)
-    return {"job": job}
+    return {"message": "Legacy Site Update recovery is disabled"}, 409
 
 
 @application.route("/benches/<string:bench>/sites/<string:site>/archive", methods=["POST"])
@@ -1945,27 +1932,30 @@ def docker_cache_utils(method: str):
 
 
 @application.route("/benches/<string:bench>/update_inplace", methods=["POST"])
-def update_inplace(bench: str):
-    sites = request.json.get("sites")
-    apps = request.json.get("apps")
-    image = request.json.get("image")
-    _bench = Server().benches[bench]
-    job = _bench.update_inplace(
-        sites,
-        image,
-        apps,
-    )
-    return {"job": job}
-
-
 @application.route("/benches/<string:bench>/recover_update_inplace", methods=["POST"])
-def recover_update_inplace(bench: str):
-    _bench = Server().benches[bench]
-    job = _bench.recover_update_inplace(
-        request.json.get("sites"),
-        request.json.get("image"),
-    )
-    return {"job": job}
+def legacy_inplace_disabled(bench: str):
+    return {"message": "Legacy in-place update and recovery are disabled"}, 409
+
+
+@application.route("/benches/<string:bench>/update_inplace_guarded", methods=["POST"])
+def update_inplace_guarded(bench: str):
+    data = request.get_json(silent=True) or {}
+    guard = data.get("guard") if isinstance(data, dict) else None
+    try:
+        validate_request(guard)
+    except ReceiptRefused as error:
+        return {"message": str(error)}, 409
+    return {"job": Server().benches[bench].update_inplace_guarded(guard, data["apps"])}
+
+
+@application.route("/benches/<string:bench>/guarded_recovery_handoff", methods=["POST"])
+def guarded_recovery_handoff(bench: str):
+    guard = request.get_json(silent=True)
+    try:
+        validate_request(guard)
+    except ReceiptRefused as error:
+        return {"message": str(error)}, 409
+    return {"job": Server().benches[bench].guarded_recovery_handoff(guard)}
 
 
 @application.route("/benches/database_host", methods=["POST"])

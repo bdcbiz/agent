@@ -24,6 +24,7 @@ import requests
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
+from agent.inplace_recovery import start as start_recovery_baseline, validate as validate_recovery_baseline
 from agent.job import job, step
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
@@ -1085,7 +1086,16 @@ class Bench(Base):
         sites: list[str],
         image: str,
         apps: list[BenchUpdateApp],
+        update_id: str | None = None,
     ):
+        for name in sites:
+            site = self.sites[name]
+            site._enable_maintenance_mode()
+            site.wait_till_ready()
+            start_recovery_baseline(site.directory, update_id)
+            site.backup_inplace_tables()
+            validate_recovery_baseline(site.directory, update_id)
+
         if not (diff_dict := self.pull_app_changes(apps).get("diff")):
             return
 
@@ -1241,7 +1251,6 @@ class Bench(Base):
             skip_search_index,
             skip_failing_patches,
         )
-        site._disable_maintenance_mode()
         return res
 
     @step("Commit Container Changes")
@@ -1256,12 +1265,11 @@ class Bench(Base):
         self,
         site_names: list[str],
         image: str,
+        update_id: str | None = None,
     ):
-        self._update_config(bench_config={"docker_image": image})
         sites = [Site(name, self) for name in site_names]
-
-        # Enable maintenance mode on sites if possible
-        self.enable_maintenance_mode(sites)
+        baselines = self.validate_inplace_baselines(sites, update_id)
+        self._update_config(bench_config={"docker_image": image})
 
         """
         Will stop and remove failed inplace updated container and
@@ -1270,21 +1278,21 @@ class Bench(Base):
         self.deploy()
 
         self.setup_nginx()
-        self.recover_sites(sites)
+        self.recover_sites(sites, baselines)
 
-    @step("Enable Maintenance Mode")
-    def enable_maintenance_mode(self, sites: list[Site]):
+    @step("Validate In Place Recovery Baseline")
+    def validate_inplace_baselines(self, sites: list[Site], update_id: str | None):
         for site in sites:
-            with suppress(Exception):
-                site._enable_maintenance_mode()
+            site.update_config({"maintenance_mode": 1})
+        return {
+            site.name: validate_recovery_baseline(site.directory, update_id, verify_payload=True)
+            for site in sites
+        }
 
     @step("Recover Sites")
-    def recover_sites(self, sites: list[Site]):
+    def recover_sites(self, sites: list[Site], baselines: dict[str, list[str]]):
         for site in sites:
-            site._restore_touched_tables()
-            with suppress(Exception):
-                site.generate_theme_files()
-            site._disable_maintenance_mode()
+            site.restore_inplace_tables(baselines[site.name])
 
 
 def get_should_run_update_phase(

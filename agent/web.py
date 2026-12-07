@@ -32,6 +32,7 @@ from agent.nginx_reload_manager import NginxReloadManager
 from agent.nginx_reload_manager import ReloadStatus as NginxReloadStatus
 from agent.proxy import Proxy
 from agent.proxysql import ProxySQL
+from agent.bench import Bench
 from agent.server import Server
 from agent.snapshot_recovery import SnapshotRecovery
 from agent.ssh import SSHProxy
@@ -1954,16 +1955,18 @@ def update_inplace(bench: str):
         sites,
         image,
         apps,
+        request.json.get("update_id"),
     )
     return {"job": job}
 
 
 @application.route("/benches/<string:bench>/recover_update_inplace", methods=["POST"])
 def recover_update_inplace(bench: str):
-    _bench = Server().benches[bench]
+    _bench = Bench(bench, Server(), mounts=request.json.get("mounts"))
     job = _bench.recover_update_inplace(
         request.json.get("sites"),
         request.json.get("image"),
+        request.json.get("update_id"),
     )
     return {"job": job}
 

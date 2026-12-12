@@ -28,7 +28,11 @@ from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.git_auth import GitAuthError, job_binding, prepare_apps, pull_in_container
 from agent.job import job, step
 from agent.mariadb_client import password_env
-from agent.registry_credentials import RegistryCredentialStore
+from agent.registry_credentials import (
+    RegistryCredentialError,
+    RegistryCredentialStore,
+    private_initialization_execution,
+)
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
 
@@ -60,6 +64,41 @@ if TYPE_CHECKING:
         setup_requirements_python: bool
         rebuild_frontend: bool
         migrate_sites: bool
+
+
+# Only native Frappe Site CLI operations used by the release route are accepted.
+# Passwords/configuration travel through docker-exec stdin, never process argv.
+_PRIVATE_SITE_CLI_RUNNER = """import json, os, sys
+payload = json.load(sys.stdin)
+os.chdir('/home/frappe/frappe-bench/sites')
+from frappe.utils.bench_helper import get_app_group
+operation = payload['operation']
+name = payload['name']
+if operation == 'new-site':
+    args = ['new-site', '--no-mariadb-socket',
+            '--mariadb-root-username', payload['database_user'],
+            '--mariadb-root-password', payload['database_password'],
+            '--admin-password', payload['admin_password'],
+            '--db-name', payload['database_name'], name]
+elif operation == 'restore':
+    args = ['--site', name, '--force', 'restore',
+            '--mariadb-user-host-login-scope', '%',
+            '--mariadb-root-username', payload['database_user'],
+            '--mariadb-root-password', payload['database_password'],
+            '--admin-password', payload['admin_password']]
+    if payload.get('public_file'):
+        args += ['--with-public-files', payload['public_file']]
+    if payload.get('private_file'):
+        args += ['--with-private-files', payload['private_file']]
+    args.append(payload['database_file'])
+elif operation == 'set-admin-password':
+    args = ['--site', name, 'set-admin-password', payload['admin_password']]
+else:
+    raise SystemExit('Unsupported private Site CLI operation')
+# This is the same native Frappe Click group used by bench_helper.main(),
+# selected explicitly so no unrelated app command modules are imported.
+get_app_group('frappe').main(args=args, prog_name='bench')
+"""
 
 
 class Bench(Base):
@@ -223,15 +262,22 @@ class Bench(Base):
     def bench_new_site(self, name, mariadb_root_password, admin_password):
         site_database, temp_user, temp_password = self.create_mariadb_user(name, mariadb_root_password)
         try:
-            return self.docker_execute(
-                f"bench new-site --no-mariadb-socket "
-                f"--mariadb-root-username {temp_user} "
-                f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password} "
-                f"--db-name {site_database} {name}"
+            return self._site_cli_execute(
+                {
+                    "operation": "new-site",
+                    "name": name,
+                    "database_user": temp_user,
+                    "database_password": temp_password,
+                    "admin_password": admin_password,
+                    "database_name": site_database,
+                }
             )
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
+
+    def _site_cli_execute(self, payload):
+        command = "/home/frappe/frappe-bench/env/bin/python -B -c " + shlex.quote(_PRIVATE_SITE_CLI_RUNNER)
+        return self.docker_execute(command, input=json.dumps(payload))
 
     @job("Create User", priority="high")
     def create_user(
@@ -428,7 +474,6 @@ class Bench(Base):
 
         return status
 
-    @job("New Site", priority="high")
     def new_site(
         self,
         name,
@@ -438,22 +483,54 @@ class Bench(Base):
         admin_password,
         create_user: dict | None = None,
     ):
-        self.bench_new_site(name, mariadb_root_password, admin_password)
-        site = Site(name, self)
-        site.install_apps(apps)
-        site.update_config(config)
-        site.enable_scheduler()
-        if create_user and create_user.get("email"):
-            site.create_user(
-                create_user.get("email"),
-                create_user.get("first_name"),
-                create_user.get("last_name"),
-                create_user.get("password"),
+        store = RegistryCredentialStore(self.server.directory)
+        reference = None
+        try:
+            reference = store.store_auth(
+                "site-new",
+                {"bench": self.name, "site": name},
+                {
+                    "config": config,
+                    "apps": apps,
+                    "mariadb_root_password": mariadb_root_password,
+                    "admin_password": admin_password,
+                    "create_user": create_user,
+                },
             )
-        self.setup_nginx()
-        self.server.reload_nginx()
+            return self._new_site_job(name, reference)
+        except BaseException:
+            try:
+                if reference:
+                    store.discard(reference)
+            finally:
+                raise RegistryCredentialError("New Site could not be queued") from None
 
-    @job("New Site from Backup", priority="high")
+    @job("New Site", priority="high")
+    def _new_site_job(self, name, credential_reference):
+        with private_initialization_execution("New Site"):
+            payload = RegistryCredentialStore(self.server.directory).consume_auth(
+                "site-new", {"bench": self.name, "site": name}, credential_reference
+            )
+            config = payload["config"]
+            apps = payload["apps"]
+            mariadb_root_password = payload["mariadb_root_password"]
+            admin_password = payload["admin_password"]
+            create_user = payload["create_user"]
+            self.bench_new_site(name, mariadb_root_password, admin_password)
+            site = Site(name, self)
+            site.install_apps(apps)
+            site.update_config(config)
+            site.enable_scheduler()
+            if create_user and create_user.get("email"):
+                site.create_user(
+                    create_user.get("email"),
+                    create_user.get("first_name"),
+                    create_user.get("last_name"),
+                    create_user.get("password"),
+                )
+            self.setup_nginx()
+            self.server.reload_nginx()
+
     def new_site_from_backup(
         self,
         name,
@@ -467,31 +544,88 @@ class Bench(Base):
         private,
         skip_failing_patches,
     ):
-        files = self.download_files(name, database, public, private)
-        self.bench_new_site(name, mariadb_root_password, admin_password)
-        site = Site(name, self)
-        site.update_config(default_config)
+        store = RegistryCredentialStore(self.server.directory)
+        reference = None
         try:
-            site.restore_site(
-                mariadb_root_password,
-                admin_password,
-                files["database"],
-                files["public"],
-                files["private"],
+            reference = store.store_auth(
+                "site-new-backup",
+                {"bench": self.name, "site": name},
+                {
+                    "default_config": default_config,
+                    "apps": apps,
+                    "mariadb_root_password": mariadb_root_password,
+                    "admin_password": admin_password,
+                    "site_config": site_config,
+                    "database": database,
+                    "public": public,
+                    "private": private,
+                    "skip_failing_patches": skip_failing_patches,
+                },
             )
-            if site_config:
-                site_config = json.loads(site_config)
-                site.update_config(site_config)
-        finally:
-            self.delete_downloaded_files(files["directory"])
-        site.uninstall_unavailable_apps(apps)
-        site.migrate(skip_failing_patches=skip_failing_patches)
-        site.set_admin_password(admin_password)
-        site.enable_scheduler()
-        self.setup_nginx()
-        self.server.reload_nginx()
+            return self._new_site_from_backup_job(name, reference)
+        except BaseException:
+            try:
+                if reference:
+                    store.discard(reference)
+            finally:
+                raise RegistryCredentialError("New Site from Backup could not be queued") from None
 
-        return site.bench_execute("list-apps")
+    @job("New Site from Backup", priority="high")
+    def _new_site_from_backup_job(self, name, credential_reference):
+        with private_initialization_execution("New Site from Backup"):
+            payload = RegistryCredentialStore(self.server.directory).consume_auth(
+                "site-new-backup", {"bench": self.name, "site": name}, credential_reference
+            )
+            default_config = payload["default_config"]
+            apps = payload["apps"]
+            mariadb_root_password = payload["mariadb_root_password"]
+            admin_password = payload["admin_password"]
+            site_config = payload["site_config"]
+            database = payload["database"]
+            public = payload["public"]
+            private = payload["private"]
+            skip_failing_patches = payload["skip_failing_patches"]
+            files = self.download_files(name, database, public, private)
+            self.bench_new_site(name, mariadb_root_password, admin_password)
+            site = Site(name, self)
+            site.update_config(default_config)
+            try:
+                site.restore_site(
+                    mariadb_root_password,
+                    admin_password,
+                    files["database"],
+                    files["public"],
+                    files["private"],
+                )
+                if site_config:
+                    site_config = json.loads(site_config)
+                    site.update_config(site_config)
+            finally:
+                self.delete_downloaded_files(files["directory"])
+            site.uninstall_unavailable_apps(apps)
+            site.migrate(skip_failing_patches=skip_failing_patches)
+            site.set_admin_password(admin_password)
+            site.enable_scheduler()
+            self.setup_nginx()
+            self.server.reload_nginx()
+
+            return site.initialization_app_result()
+
+    @job("Restore Site", priority="default")
+    def _restore_site_job(self, name, credential_reference):
+        with private_initialization_execution("Restore Site"):
+            payload = RegistryCredentialStore(self.server.directory).consume_auth(
+                "site-restore", {"bench": self.name, "site": name}, credential_reference
+            )
+            return Site(name, self)._restore_site(**payload)
+
+    @job("Backup Site", priority="backup")
+    def _backup_site_job(self, name, credential_reference):
+        with private_initialization_execution("Backup Site"):
+            payload = RegistryCredentialStore(self.server.directory).consume_auth(
+                "site-backup", {"bench": self.name, "site": name}, credential_reference
+            )
+            return Site(name, self)._backup_site(**payload)
 
     @step("Archive Site")
     def bench_archive_site(self, name, mariadb_root_password, force):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import traceback
@@ -18,6 +19,12 @@ from agent import uid_compat
 from agent.exceptions import AgentException
 from agent.job import connection
 from agent.redact import redact_command, redact_text
+from agent.registry_credentials import (
+    initialization_execution_is_private,
+    initialization_operation,
+    initialization_preserves_output,
+    private_initialization_data,
+)
 from agent.utils import get_execution_result
 
 if TYPE_CHECKING:
@@ -53,6 +60,10 @@ class Base:
         non_zero_throw=True,
         env=None,
     ):
+        if initialization_execution_is_private():
+            return self._execute_private_initialization(
+                command, directory, input, executable, non_zero_throw, env
+            )
         directory = directory or self.directory
         start = datetime.now()
         self.skip_output_log = skip_output_log
@@ -92,6 +103,67 @@ class Base:
                 }
             )
             self.log()
+        return self.data
+
+    def _execute_private_initialization(self, command, directory, input, executable, non_zero_throw, env):
+        """Run the native command without publishing configuration or tool reflection.
+
+        Site parsers receive a separate raw return value, never self.data/logs.
+        Unrelated workflows retain execute/run_subprocess's normal behavior.
+        """
+        directory = directory or self.directory
+        start = datetime.now()
+        self.skip_output_log = True
+        operation = initialization_operation()
+        preserve_output = initialization_preserves_output()
+        self.data = get_execution_result(operation + " command", directory, start)
+        self.log()
+        process = None
+        try:
+            use_shell = isinstance(command, str)
+            if not use_shell and executable is not None:
+                raise TypeError("Invalid executable for list command")
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE if preserve_output else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT if preserve_output else subprocess.DEVNULL,
+                stdin=subprocess.PIPE if input else None,
+                cwd=directory,
+                shell=use_shell,
+                executable=executable,
+                env={**os.environ, **env} if env else None,
+                start_new_session=True,
+            )
+            captured, _ = process.communicate(input=input.encode() if input else None)
+            returncode = process.returncode
+            if non_zero_throw and returncode:
+                raise subprocess.CalledProcessError(returncode, operation + " command")
+        except BaseException:
+            if process and process.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            end = datetime.now()
+            self.data.update(
+                status="Failure",
+                output=operation + " command failed",
+                returncode=process.returncode if process else None,
+                duration=end - start,
+                end=end,
+            )
+            self.log()
+            raise AgentException(private_initialization_data(self.data)) from None
+        end = datetime.now()
+        self.data.update(
+            status="Success",
+            output=operation + " command completed",
+            returncode=returncode,
+            duration=end - start,
+            end=end,
+        )
+        self.log()
+        if preserve_output:
+            return dict(self.data, output=(captured or b"").decode(errors="replace"))
         return self.data
 
     def run_subprocess(self, command, directory, input, executable, non_zero_throw=True, env=None):
@@ -168,11 +240,19 @@ class Base:
         return "\n".join(lines)
 
     def publish_lines(self, lines: list[str]):
+        if initialization_execution_is_private():
+            self.data.update({"output": initialization_operation() + " operation"})
+            self.update_redis()
+            return
         output = "\n".join(lines)
         self.data.update({"output": output})
         self.update_redis()
 
     def publish_data(self, data: Any):
+        if initialization_execution_is_private():
+            self.data.update({"output": initialization_operation() + " operation"})
+            self.update_redis()
+            return
         if not isinstance(data, str):
             data = json.dumps(data, default=str)
 
@@ -183,7 +263,8 @@ class Base:
         if not (redis_key := self.get_redis_key()):
             return
 
-        value = json.dumps(self.data, default=str)
+        data = private_initialization_data(self.data) if initialization_execution_is_private() else self.data
+        value = json.dumps(data, default=str)
         self.push_redis_value(redis_key, value)
         self.redis.expire(redis_key, 60 * 60 * 6)
 
@@ -272,7 +353,11 @@ class Base:
             self._config_file_lock.release()
 
     def log(self):
-        data = self.data.copy()
+        data = (
+            private_initialization_data(self.data)
+            if initialization_execution_is_private()
+            else self.data.copy()
+        )
         if self.skip_output_log:
             data.update({"output": ""})
         print(json.dumps(data, default=str))

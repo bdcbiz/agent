@@ -361,10 +361,7 @@ class ValidationManager(Base, JobMixin):
             actual += ".0"
 
         sv_actual = sv.Version(actual)
-        try:
-            sv_expected = sv.SimpleSpec(expected)
-        except ValueError:
-            sv_expected = sv.NpmSpec(expected)
+        sv_expected = sv.SimpleSpec(expected)
 
         return sv_actual in sv_expected
 

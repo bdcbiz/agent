@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from agent.job import job, step
+from agent.mariadb_client import password_env
 from agent.server import Server
 from agent.utils import db_dump_cli
 
@@ -160,7 +161,6 @@ class SnapshotRecovery(Server):
             database_ip,
             "-u",
             "root",
-            f"-p{mariadb_root_password}",
             database_name,
             "|",
             "gzip",
@@ -168,7 +168,8 @@ class SnapshotRecovery(Server):
             file_path,
         ]
 
-        subprocess.run(" ".join(command), shell=True, check=True)
+        with password_env(mariadb_root_password) as env:
+            subprocess.run(" ".join(command), shell=True, check=True, env={**os.environ, **env})
 
     @step("Upload Backup Files to S3")
     def upload_backup_files_to_s3(self, backup_files, offsite) -> str:
@@ -181,20 +182,21 @@ class SnapshotRecovery(Server):
             offsite["path"],
         )
         region = auth.get("REGION")
+        # Press already sends ENDPOINT_URL (agent.py:2012) but this client
+        # never read it, so every upload went to real AWS regardless of the
+        # configured bucket — MinIO keys against Amazon, InvalidAccessKeyId.
+        endpoint_url = auth.get("ENDPOINT_URL")
 
+        client_kwargs = {
+            "aws_access_key_id": auth["ACCESS_KEY"],
+            "aws_secret_access_key": auth["SECRET_KEY"],
+        }
         if region:
-            s3 = boto3.client(
-                "s3",
-                aws_access_key_id=auth["ACCESS_KEY"],
-                aws_secret_access_key=auth["SECRET_KEY"],
-                region_name=region,
-            )
-        else:
-            s3 = boto3.client(
-                "s3",
-                aws_access_key_id=auth["ACCESS_KEY"],
-                aws_secret_access_key=auth["SECRET_KEY"],
-            )
+            client_kwargs["region_name"] = region
+        if endpoint_url:
+            client_kwargs["endpoint_url"] = endpoint_url
+
+        s3 = boto3.client("s3", **client_kwargs)
 
         for backup_file in backup_files.values():
             file_name = backup_file["file"].split(os.sep)[-1]

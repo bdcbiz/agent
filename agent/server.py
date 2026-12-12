@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import ipaddress
 import json
 import os
 import platform
@@ -14,10 +13,12 @@ from contextlib import suppress
 from datetime import datetime
 from urllib.parse import urlparse
 
+import psutil
 from jinja2 import Environment, PackageLoader
 from passlib.hash import pbkdf2_sha256 as pbkdf2
 from peewee import MySQLDatabase
 
+from agent import uid_compat
 from agent.application_storage_analyzer import (
     analyze_benches_structure,
     format_size,
@@ -33,28 +34,6 @@ from agent.nfs_handler import NFSHandler
 from agent.patch_handler import run_patches
 from agent.site import Site
 from agent.utils import get_supervisor_processes_status, is_registry_healthy
-
-
-def is_ip_network(value: object) -> bool:
-    """Whether the value is an IP address or CIDR that nginx will accept."""
-    if not isinstance(value, str):
-        return False
-    try:
-        ipaddress.ip_network(value, strict=False)
-    except ValueError:
-        return False
-    return True
-
-
-def validate_ip_sources(ip_accept: list[str], ip_drop: list[str], proxy_ip: str | None) -> None:
-    """Nginx renders these raw, so one bad value breaks every reload that follows."""
-    sources = [*ip_accept, *ip_drop]
-    if proxy_ip:
-        sources.append(proxy_ip)
-
-    for source in sources:
-        if not is_ip_network(source):
-            raise AgentException({"error": f"{source!r} is not a valid IP address or CIDR."})
 
 
 class Server(Base):
@@ -121,6 +100,12 @@ class Server(Base):
         for directory in directories:
             os.mkdir(os.path.join(bench_directory, directory))
 
+        # Before anything is written into them. On a host whose frappe is uid
+        # 1000 this returns immediately and the directories are left exactly as
+        # they were; elsewhere it installs the default ACLs that let the
+        # container's uid write into the bind mounts below. uid_compat.py.
+        uid_compat.share_path(bench_directory, recursive=True)
+
         bench_config_file = os.path.join(bench_directory, "config.json")
         with open(bench_config_file, "w") as f:
             json.dump(config, f, indent=1, sort_keys=True)
@@ -132,8 +117,9 @@ class Server(Base):
         config_directory = os.path.join(bench_directory, "config")
         command = (
             "docker run --rm --net none "
+            f"{uid_compat.copy_out_run_args()}"
             f"-v {config_directory}:/home/frappe/frappe-bench/configmount "
-            f"{config['docker_image']} cp -LR config/. configmount"
+            f"{config['docker_image']} {uid_compat.copy_out_command('config', 'configmount')}"
         )
         self.execute(command, directory=bench_directory)
 
@@ -141,10 +127,17 @@ class Server(Base):
         # Copy sites directory from image to host system
         command = (
             "docker run --rm --net none "
+            f"{uid_compat.copy_out_run_args()}"
             f"-v {sites_directory}:/home/frappe/frappe-bench/sitesmount "
-            f"{config['docker_image']} cp -LR sites/. sitesmount"
+            f"{config['docker_image']} {uid_compat.copy_out_command('sites', 'sitesmount')}"
         )
-        return self.execute(command, directory=bench_directory)
+        result = self.execute(command, directory=bench_directory)
+
+        # Both `cp -LR` runs above wrote as the *container's* uid. Re-assert
+        # shared access so the agent can still manage what the container just
+        # created. No-op on an aligned host.
+        uid_compat.share_path(bench_directory, recursive=True)
+        return result
 
     def dump(self):
         return {
@@ -249,17 +242,6 @@ class Server(Base):
 
             self.disable_production_on_bench(bench_name)
             self._move_bench_to_archived_directory(bench_name)
-
-    @job("Fetch Backup Jobs")
-    def fetch_backup_jobs(self, site: str, start: str, end: str):
-        return self._fetch_backup_jobs(site, start, end)
-
-    @step("Fetch Backup Jobs")
-    def _fetch_backup_jobs(self, site: str, start: str, end: str):
-        """Walking the job database can take seconds, so it runs here and not in a worker."""
-        from agent.backup_log import get_backup_jobs
-
-        return get_backup_jobs(site, start, end)
 
     @job("Push Images to Registry")
     def push_images_to_registry(self, images: list[str], registry_settings: dict[str, str]) -> None:
@@ -564,7 +546,7 @@ class Server(Base):
 
         target = Bench(target, self)
         self.move_site(site, target)
-        source.setup_nginx(ignore_missing_site_configs=True)
+        source.setup_nginx()
         target.setup_nginx_target()
         self.reload_nginx()
 
@@ -603,7 +585,7 @@ class Server(Base):
         target = Bench(target, self)
         self.move_site(site, target)
 
-        source.setup_nginx(ignore_missing_site_configs=True)
+        source.setup_nginx()
         target.setup_nginx_target()
         self.reload_nginx()
 
@@ -748,12 +730,16 @@ class Server(Base):
             shutil.move(destination, archived_site_path)
         shutil.move(site.directory, target.sites_directory)
 
-    def execute(self, command, directory=None, skip_output_log=False, non_zero_throw=True):
+    def execute(
+        self, command, directory=None, skip_output_log=False, non_zero_throw=True, input=None, env=None
+    ):
         return super().execute(
             command,
             directory=directory,
             skip_output_log=skip_output_log,
             non_zero_throw=non_zero_throw,
+            input=input,
+            env=env,
         )
 
     @job("Pull Docker Images", priority="high")
@@ -818,22 +804,15 @@ class Server(Base):
         )
 
     @job("Update NGINX IP access")
-    def update_nginx_access(self, ip_accept: list[str], ip_drop: list[str], proxy_ip: str | None = None):
-        self.update_config_ip(ip_accept, ip_drop, proxy_ip)
+    def update_nginx_access(self, ip_accept: list[str], ip_drop: list[str]):
+        self.update_config_ip(ip_accept, ip_drop)
         self.update_agent_nginx_config()
         self.reload_nginx()
 
     @step("Update config IP access")
-    def update_config_ip(self, ip_accept: list[str], ip_drop: list[str], proxy_ip: str | None = None):
-        # Reject before the lock is taken, so a bad value leaves the server on
-        # the config it already had.
-        validate_ip_sources(ip_accept, ip_drop, proxy_ip)
-
+    def update_config_ip(self, ip_accept: list[str], ip_drop: list[str]):
         config = self.get_config(for_update=True)
         config.update({"ip_accept": ip_accept, "ip_drop": ip_drop})
-        # Without it nginx matches the proxy's own address and every rule passes.
-        if proxy_ip:
-            config["proxy_ip"] = proxy_ip
         self.set_config(config, indent=4)
 
     def update_config(self, value):
@@ -902,6 +881,22 @@ class Server(Base):
     def get_running_bench_containers(self) -> list[str]:
         """Get the actual containers skipping the `Server.benches` property"""
         return self.execute("docker ps --format '{{.Names}}'")["output"].split("\n")
+
+    def get_listening_ports(self) -> list[int]:
+        """Every TCP port in LISTEN on this host, whoever owns it.
+
+        Press allocates a bench port offset from its own Bench rows, so it is blind
+        to anything it did not install - a native bench's redis on 11000/13000, say.
+        This is how it finds out. Reported for the whole host, not just the agent's
+        benches, because a collision does not care who bound the port first.
+        """
+        return sorted(
+            {
+                connection.laddr.port
+                for connection in psutil.net_connections(kind="tcp")
+                if connection.status == psutil.CONN_LISTEN and connection.laddr
+            }
+        )
 
     @property
     def job_record(self):
@@ -1232,7 +1227,7 @@ class Server(Base):
             {
                 "proxy_ip": self.config.get("proxy_ip"),
                 "tls_protocols": self.config.get("tls_protocols"),
-                "nginx_vts_module_enabled": self.config.get("nginx_vts_module_enabled", False),
+                "nginx_vts_module_enabled": self.config.get("nginx_vts_module_enabled", True),
                 "ip_whitelist": self.config.get("ip_whitelist", []),
                 "conf_directory": os.path.join(self.config.get("benches_directory"), "*", "nginx.conf"),
                 "ip_accept": self.config.get("ip_accept", []),
@@ -1255,7 +1250,7 @@ class Server(Base):
                 "trace": self.config.get("trace", False),
                 "tls_directory": self.config["tls_directory"],
                 "nginx_directory": self.nginx_directory,
-                "nginx_vts_module_enabled": self.config.get("nginx_vts_module_enabled", False),
+                "nginx_vts_module_enabled": self.config.get("nginx_vts_module_enabled", True),
                 "pages_directory": os.path.join(self.directory, "repo", "agent", "pages"),
                 "tls_protocols": self.config.get("tls_protocols"),
                 "press_url": self.config.get("press_url"),

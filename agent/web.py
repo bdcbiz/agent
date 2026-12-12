@@ -16,7 +16,6 @@ from rq.exceptions import NoSuchJobError
 from rq.job import Job as RQJob
 from rq.job import JobStatus
 
-from agent.backup_log import InvalidRange, parse_range
 from agent.base import AgentException
 from agent.builder import ImageBuilder, PatchImageBuilder
 from agent.database import JSONEncoderForSQLQueryResult
@@ -270,6 +269,11 @@ def get_running_benches():
     return {"benches": Server().get_running_bench_containers()}
 
 
+@application.route("/server/used-ports", methods=["GET"])
+def get_used_ports():
+    return {"ports": Server().get_listening_ports()}
+
+
 @application.route("/server/force-remove-all-benches", methods=["POST"])
 def force_remove_all_benches():
     job = Server().force_remove_all_benches()
@@ -347,7 +351,6 @@ def update_nginx_ip_access():
     job = Server().update_nginx_access(
         ip_accept=data.get("ip_accept", []),
         ip_drop=data.get("ip_drop", []),
-        proxy_ip=data.get("proxy_ip"),
     )
     return {"job": job}
 
@@ -1358,18 +1361,6 @@ def refresh_database_usage():
     return {"job": job}
 
 
-@application.route("/database/check-and-repair-tables", methods=["POST"])
-def check_and_repair_tables():
-    data = request.json
-    job = DatabaseServer().check_and_repair_tables_job(
-        private_ip=data["private_ip"],
-        mariadb_root_password=data["mariadb_root_password"],
-        database=data["database"],
-        tables=data.get("tables"),
-    )
-    return {"job": job}
-
-
 @application.route("/database/binary/logs")
 def get_binary_logs():
     return jsonify(DatabaseServer().binary_logs)
@@ -1452,18 +1443,6 @@ def get_binlogs():
 def upload_binlogs_to_s3():
     data = request.json
     job = DatabaseServer().upload_binlogs_to_s3_job(**data)
-    return {"job": job}
-
-
-@application.route("/database/audit-logs/list", methods=["GET"])
-def get_audit_logs():
-    return jsonify(DatabaseServer().get_audit_logs())
-
-
-@application.route("/database/audit-logs/upload", methods=["POST"])
-def upload_audit_logs_to_s3():
-    data = request.json
-    job = DatabaseServer().upload_audit_logs_to_s3_job(**data)
     return {"job": job}
 
 
@@ -1675,27 +1654,6 @@ def jobs(id=None, ids=None, status=None):
         data = get_jobs(limit=100)
 
     return jsonify(json.loads(json.dumps(data, default=str)))
-
-
-@application.route("/server/backup-jobs", methods=["POST"])
-def fetch_backup_jobs():
-    """Queue a read of the job database for one site's backups, for an audit of a past date.
-
-    Scoped to the named site and a bounded date range, so it cannot be used to walk the
-    whole job database or read another site's runs. The range is checked here so a bad
-    one is a failed request rather than a failed job.
-    """
-    site = request.args.get("site")
-    if not site:
-        return jsonify({"message": "site is required"}), 400
-
-    try:
-        parse_range(request.args.get("start"), request.args.get("end"))
-    except InvalidRange as e:
-        return jsonify({"message": str(e)}), 400
-
-    job = Server().fetch_backup_jobs(site, request.args.get("start"), request.args.get("end"))
-    return {"job": job}
 
 
 @application.route("/jobs/<int:id>/cancel", methods=["POST"])

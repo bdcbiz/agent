@@ -14,8 +14,10 @@ from typing import TYPE_CHECKING
 import filelock
 import redis
 
+from agent import uid_compat
 from agent.exceptions import AgentException
 from agent.job import connection
+from agent.redact import redact_command, redact_text
 from agent.utils import get_execution_result
 
 if TYPE_CHECKING:
@@ -49,11 +51,13 @@ class Base:
         skip_output_log=False,
         executable=None,
         non_zero_throw=True,
+        env=None,
     ):
         directory = directory or self.directory
         start = datetime.now()
         self.skip_output_log = skip_output_log
-        self.data = get_execution_result(command, directory, start)
+        # The command goes to the logs and to Press, so it must not carry a password
+        self.data = get_execution_result(redact_command(command), directory, start)
         self.log()
         output = ""
         try:
@@ -63,6 +67,7 @@ class Base:
                 input,
                 executable,
                 non_zero_throw,
+                env,
             )
         except subprocess.CalledProcessError as e:
             output = str(e.output or "")
@@ -70,7 +75,7 @@ class Base:
             self.data.update(
                 {
                     "status": "Failure",
-                    "traceback": "".join(traceback.format_exc()),
+                    "traceback": redact_text("".join(traceback.format_exc())),
                 }
             )
             raise AgentException(self.data) from e
@@ -89,7 +94,7 @@ class Base:
             self.log()
         return self.data
 
-    def run_subprocess(self, command, directory, input, executable, non_zero_throw=True):
+    def run_subprocess(self, command, directory, input, executable, non_zero_throw=True, env=None):
         # Start a child process and start reading output immediately
         if isinstance(command, str):
             import warnings
@@ -116,6 +121,7 @@ class Base:
             cwd=directory,
             shell=use_shell,
             executable=executable,
+            env={**os.environ, **env} if env else None,
         ) as process:
             if input:
                 process._stdin_write(input.encode())
@@ -254,6 +260,13 @@ class Base:
         except Exception as e:
             os.rename(self.config_file + ".bak", self.config_file)
             raise e
+
+        # `copy2` carries the temp file's mode across, and NamedTemporaryFile is
+        # 0600 by construction -- which is exactly what makes a bench container
+        # running under a different uid unable to read common_site_config.json.
+        # Restore shared access every time the file is rewritten. No-op on a
+        # host whose frappe is uid 1000. See agent/uid_compat.py.
+        uid_compat.share_path(self.config_file)
 
         if release_lock and self._config_file_lock:
             self._config_file_lock.release()

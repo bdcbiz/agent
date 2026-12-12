@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import string
 import tempfile
@@ -21,12 +22,29 @@ from urllib.parse import urlparse
 
 import requests
 
+from agent import uid_compat
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import job, step
+from agent.mariadb_client import password_env
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
+
+# Keep the fleet's container-side database vantage without putting either the
+# root password or SQL (which can contain a generated password) in command argv.
+# Only stdin carries the private option file and statement. Native client output
+# and exit status retain their usual Base/Job handling.
+_MARIADB_ROOT_RUNNER = """import json, os, subprocess, sys, tempfile
+payload = json.load(sys.stdin)
+with tempfile.TemporaryDirectory(prefix="agent-mariadb-") as home:
+    path = os.path.join(home, ".my.cnf")
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as option_file:
+        option_file.write(payload["option_file"])
+    result = subprocess.run(payload["argv"], input=payload["query"], text=True,
+                            env={**os.environ, "HOME": home})
+sys.exit(result.returncode)
+"""
 
 if TYPE_CHECKING:
     from agent.server import Server
@@ -166,12 +184,13 @@ class Bench(Base):
                 traceback.print_exc()
         return analytics
 
-    def execute(self, command, input=None, non_zero_throw=True):
+    def execute(self, command, input=None, non_zero_throw=True, env=None):
         return super().execute(
             command,
             directory=self.directory,
             input=input,
             non_zero_throw=non_zero_throw,
+            env=env,
         )
 
     def docker_execute(
@@ -268,6 +287,42 @@ class Bench(Base):
     def get_random_string(self, length):
         return "".join(choices(string.ascii_letters + string.digits, k=length))
 
+    def _mariadb_root_execute(self, query, mariadb_root_password):
+        """Run one root statement against this bench's database server.
+
+        Deliberately `docker_execute`, not `execute`. The bench container is the
+        only vantage point that is correct on every topology:
+
+        * `self.host` comes from this bench's `common_site_config.json`, which is
+          the address the *container* uses for all normal site traffic. If it is
+          not reachable from inside the container the bench is already broken, so
+          running admin statements from there can never be worse than running
+          them from the host -- and it removes the requirement that the bare host
+          also have line-of-sight to the database server and a mysql client
+          installed.
+        * MariaDB scopes users and grants by the *source* of the connection.
+          From the host, a one-box branch pointing at the docker bridge
+          (`172.17.0.1`) is reverse-resolved to the box's own hostname and
+          matched as its LAN address, so the deploy needs a bespoke
+          `root@'192.168.1.x'` grant invented per branch. From inside the
+          container the source is `172.17.0.x` with no reverse entry, so it
+          matches a plain `root@'172.%'` on every single-box branch, and the
+          per-branch grant disappears.
+
+        Same statement, same credentials, one mechanism, correct on both a
+        one-box branch and a split app/database topology.
+        """
+        with password_env(mariadb_root_password) as env:
+            with open(os.path.join(env["HOME"], ".my.cnf")) as option_file:
+                payload = json.dumps(
+                    {
+                        "option_file": option_file.read(),
+                        "query": query,
+                        "argv": ["mysql", "-h", str(self.host), "-P", str(self.db_port), "-uroot"],
+                    }
+                )
+            return self.docker_execute("python3 -c " + shlex.quote(_MARIADB_ROOT_RUNNER), input=payload)
+
     def create_mariadb_user(self, site, mariadb_root_password, database=None):
         database = database or self.get_database_name(site)
         user = f"{database}_limited"
@@ -281,8 +336,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
-            self.execute(command)
+            self._mariadb_root_execute(query, mariadb_root_password)
         return database, user, password
 
     def drop_mariadb_user(self, site, mariadb_root_password, database=None):
@@ -294,8 +348,7 @@ class Bench(Base):
             "FLUSH PRIVILEGES",
         ]
         for query in queries:
-            command = f'mysql -h {self.host} -P {self.db_port} -uroot -p{mariadb_root_password} -e "{query}"'
-            self.execute(command)
+            self._mariadb_root_execute(query, mariadb_root_password)
 
     def fetch_monitor_data(self):
         lines = []
@@ -512,11 +565,11 @@ class Bench(Base):
         return backups
 
     @step("Bench Setup NGINX")
-    def setup_nginx(self, ignore_missing_site_configs=False):
+    def setup_nginx(self):
         from filelock import FileLock
 
         with FileLock(os.path.join(self.directory, "nginx.config.lock")):
-            self.generate_nginx_config(ignore_missing_site_configs=ignore_missing_site_configs)
+            self.generate_nginx_config()
         return self.server._reload_nginx()
 
     @step("Bench Setup NGINX Target")
@@ -533,22 +586,9 @@ class Bench(Base):
                 if site.name.endswith("." + wildcard_domain):
                     site.host = "*." + wildcard_domain
 
-    def generate_nginx_config(self, ignore_missing_site_configs=False):
-        sites = list(self.valid_sites.values())
-        while True:
-            try:
-                domains = _get_domains(sites)
-                cors_origins = _get_cors_origins(sites, self.common_site_config.get("allow_cors"))
-            except FileNotFoundError as error:
-                missing_site = next((site for site in sites if site.config_file == error.filename), None)
-                if not ignore_missing_site_configs or not missing_site:
-                    raise
-
-                # Parallel site updates can move a site after this source bench's site list is read.
-                # Ignore that stale entry only site update jobs
-                sites.remove(missing_site)
-                continue
-            break
+    def generate_nginx_config(self):
+        sites = [s for s in self.valid_sites.values()]
+        domains = _get_domains(sites)
 
         if standalone := self.server.config.get("standalone"):
             self._set_sites_host(sites)
@@ -570,7 +610,7 @@ class Bench(Base):
             "nginx_directory": self.server.nginx_directory,
             "tls_protocols": self.server.config.get("tls_protocols"),
             "code_server": codeserver,
-            "cors_origins": cors_origins,
+            "cors_origins": _get_cors_origins(sites, self.common_site_config.get("allow_cors")),
         }
         nginx_config = os.path.join(self.directory, "nginx.conf")
 
@@ -858,6 +898,12 @@ class Bench(Base):
 
             command = (
                 "docker run -d --init -u frappe "
+                # Empty string on any host whose `frappe` is uid 1000, which is
+                # every Frappe-Cloud-provisioned node. On an adopted box where
+                # uid 1000 was already taken, this adds the host's frappe group
+                # as a supplementary group so the container can reach
+                # group-readable host files. See agent/uid_compat.py.
+                f"{uid_compat.container_user_args() or ''}"
                 f"--restart always --hostname {self.name} "
                 "--security-opt seccomp=unconfined "
                 f"-p 127.0.0.1:{self.bench_config['web_port']}:8000 "
@@ -1012,12 +1058,16 @@ class Bench(Base):
 
         os.rename(self.bench_config_file, self.bench_config_file + ".bak")
 
+        # Same 0600-from-NamedTemporaryFile problem as base.set_config; see the
+        # note there and agent/uid_compat.py.
         try:
             shutil.copy2(temp_file.name, self.bench_config_file)
             os.remove(temp_file.name)
         except Exception as e:
             os.rename(self.bench_config_file + ".bak", self.bench_config_file)
             raise e
+
+        uid_compat.share_path(self.bench_config_file)
 
     @job("Patch App")
     def patch_app(
@@ -1609,10 +1659,7 @@ def _normalize_cors_origins(origins: str | list[str] | None) -> list[str]:
     return normalized
 
 
-def _get_cors_origins(
-    sites: list[Site],
-    bench_cors: str | list[str] | None = None,
-) -> list[tuple[str, str]]:
+def _get_cors_origins(sites: list[Site], bench_cors: str | list[str] | None = None) -> list[tuple[str, str]]:
     """Return nginx map entries for site-aware CORS responses.
 
     Exact origins are matched against ``$host:$http_origin`` and echoed back

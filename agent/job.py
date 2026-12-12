@@ -33,7 +33,13 @@ if os.environ.get("SENTRY_DSN"):
     try:
         import sentry_sdk
 
-        sentry_sdk.init(dsn=os.environ["SENTRY_DSN"])
+        from agent.credential_telemetry import credential_before_send
+
+        sentry_sdk.init(
+            dsn=os.environ["SENTRY_DSN"],
+            before_send=credential_before_send,
+            before_send_transaction=credential_before_send,
+        )
     except ImportError:
         pass
 

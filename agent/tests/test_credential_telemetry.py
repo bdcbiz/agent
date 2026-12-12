@@ -1,0 +1,143 @@
+"""Native SDK recording transport: synthetic data only, no network."""
+
+import importlib.util
+import unittest
+from pathlib import Path
+
+import sentry_sdk
+from sentry_sdk.transport import Transport
+
+SPEC = importlib.util.spec_from_file_location(
+    "credential_telemetry_subject", Path(__file__).resolve().parents[1] / "credential_telemetry.py"
+)
+SUBJECT = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(SUBJECT)
+SENTINEL = "SYNTHETIC_CREDENTIAL_MUST_NEVER_REACH_TELEMETRY"
+
+
+class RecordingTransport(Transport):
+    def __init__(self, options):
+        super().__init__(options)
+        self.envelopes = []
+
+    def capture_envelope(self, envelope):
+        self.envelopes.append(envelope.serialize())
+
+
+class TestCredentialTelemetry(unittest.TestCase):
+    def setUp(self):
+        self.client = sentry_sdk.Client(
+            dsn="https://synthetic@example.invalid/1",
+            default_integrations=False,
+            transport=RecordingTransport,
+            before_send=SUBJECT.credential_before_send,
+            before_send_transaction=SUBJECT.credential_before_send,
+            include_local_variables=True,
+            traces_sample_rate=1.0,
+        )
+
+    def tearDown(self):
+        self.client.close()
+
+    def emit(self, event):
+        self.client.capture_event(event)
+        self.client.flush()
+
+    def test_protected_http_bodies_are_dropped_before_transport(self):
+        for path in ("/server/push-images", "/server/pull-images", "/benches/synthetic/update_inplace"):
+            self.emit(
+                {"message": "synthetic", "request": {"url": "http://localhost" + path, "data": SENTINEL}}
+            )
+        self.assertEqual(self.client.transport.envelopes, [])
+
+    def test_protected_native_frames_drop_locals(self):
+        cases = [
+            ("agent.web", "update_inplace"),
+            ("agent.server", "docker_login"),
+            ("agent.bench", "_update_inplace_job"),
+            ("agent.git_auth", "prepare_apps"),
+            ("agent.registry_credentials", "store_auth"),
+        ]
+        for module, function in cases:
+            self.emit(
+                {
+                    "exception": {
+                        "values": [
+                            {
+                                "type": "RuntimeError",
+                                "value": "safe",
+                                "stacktrace": {
+                                    "frames": [
+                                        {
+                                            "module": module,
+                                            "function": function,
+                                            "vars": {"password": SENTINEL},
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                }
+            )
+        self.assertEqual(self.client.transport.envelopes, [])
+
+    def test_sdk_actual_traceback_locals_are_dropped(self):
+        namespace = {"__name__": "agent.git_auth"}
+        exec(
+            compile(
+                "def prepare_apps():\n credential = "
+                + repr(SENTINEL)
+                + "\n raise RuntimeError('safe synthetic failure')\n",
+                "synthetic/agent/git_auth.py",
+                "exec",
+            ),
+            namespace,
+        )
+        try:
+            namespace["prepare_apps"]()
+        except RuntimeError as error:
+            with sentry_sdk.isolation_scope() as scope:
+                scope.set_client(self.client)
+                sentry_sdk.capture_exception(error)
+        self.client.flush()
+        self.assertEqual(self.client.transport.envelopes, [])
+
+    def test_unrelated_telemetry_is_preserved(self):
+        self.emit({"message": "unrelated synthetic event", "request": {"url": "http://localhost/health"}})
+        self.assertEqual(len(self.client.transport.envelopes), 1)
+        self.assertNotIn(SENTINEL.encode(), b"".join(self.client.transport.envelopes))
+
+    def test_same_function_name_in_unrelated_module_is_not_suppressed(self):
+        event = {
+            "exception": {
+                "values": [
+                    {"stacktrace": {"frames": [{"module": "agent.unrelated", "function": "docker_login"}]}}
+                ]
+            }
+        }
+        self.assertIs(SUBJECT.credential_before_send(event, {}), event)
+
+    def test_native_sdk_transactions_do_not_export_job_credentials(self):
+        with sentry_sdk.isolation_scope() as scope:
+            scope.set_client(self.client)
+            for name in (
+                "agent.server.Server._pull_docker_images_job",
+                "agent.bench.Bench._update_inplace_job",
+            ):
+                with sentry_sdk.start_transaction(name=name) as transaction:
+                    transaction.set_data("synthetic", SENTINEL)
+        self.client.flush()
+        self.assertEqual(self.client.transport.envelopes, [])
+
+    def test_unrelated_transaction_is_preserved(self):
+        with sentry_sdk.isolation_scope() as scope:
+            scope.set_client(self.client)
+            with sentry_sdk.start_transaction(name="agent.unrelated.safe_operation"):
+                pass
+        self.client.flush()
+        self.assertEqual(len(self.client.transport.envelopes), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,12 +20,21 @@ from agent.base import AgentException, Base
 from agent.database import Database
 from agent.job import job, step
 from agent.mariadb_client import password_env
+from agent.registry_credentials import (
+    RegistryCredentialError,
+    RegistryCredentialStore,
+    initialization_execution_is_private,
+)
 from agent.utils import b2mb, compute_file_hash, db_client_cli, db_dump_cli, get_size
 
 if TYPE_CHECKING:
     from agent.bench import Bench
 
 LIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
+
+
+def _backup_diagnostic(message):
+    print("Backup upload metadata unavailable" if initialization_execution_is_private() else message)
 
 
 class Site(Base):
@@ -123,30 +132,23 @@ class Site(Base):
         public_file = public_file.replace(sites_directory, "/home/frappe/frappe-bench/sites")
         private_file = private_file.replace(sites_directory, "/home/frappe/frappe-bench/sites")
 
-        public_file_option = f"--with-public-files {public_file}" if public_file else ""
-        private_file_option = f"--with-private-files {private_file} " if private_file else ""
-
         _, temp_user, temp_password = self.bench.create_mariadb_user(
             self.name, mariadb_root_password, self.database
         )
         try:
-            return self.bench_execute(
-                # `--mariadb-user-host-login-scope %` matches what bench_new_site
-                # already gets via --no-mariadb-socket. Without it frappe's
-                # DbManager falls back to SELECT USER() and scopes the site's
-                # grant to whatever host the bootstrap connection happened to
-                # look like at that instant, which is not necessarily the host
-                # the site connects from afterwards. Restore is the path most
-                # likely to run on a different server than where the site was
-                # created, so it is the one that must not guess.
-                "--force restore "
-                f"--mariadb-user-host-login-scope % "
-                f"--mariadb-root-username {temp_user} "
-                f"--mariadb-root-password {temp_password} "
-                f"--admin-password {admin_password} "
-                f"{public_file_option} "
-                f"{private_file_option} "
-                f"{database_file}"
+            # Preserve native restore's explicit host-login scope, including
+            # encrypted backups; only transport of the same CLI values changes.
+            return self.bench._site_cli_execute(
+                {
+                    "operation": "restore",
+                    "name": self.name,
+                    "database_user": temp_user,
+                    "database_password": temp_password,
+                    "admin_password": admin_password,
+                    "database_file": database_file,
+                    "public_file": public_file,
+                    "private_file": private_file,
+                }
             )
         finally:
             self.bench.drop_mariadb_user(self.name, mariadb_root_password, self.database)
@@ -236,8 +238,43 @@ class Site(Base):
 
         return {"output": data}
 
-    @job("Restore Site")
     def restore_job(
+        self,
+        apps,
+        mariadb_root_password,
+        admin_password,
+        database,
+        public,
+        private,
+        sanitized_config_content,
+        skip_failing_patches,
+    ):
+        store = RegistryCredentialStore(self.bench.server.directory)
+        reference = None
+        try:
+            reference = store.store_auth(
+                "site-restore",
+                {"bench": self.bench.name, "site": self.name},
+                {
+                    "apps": apps,
+                    "mariadb_root_password": mariadb_root_password,
+                    "admin_password": admin_password,
+                    "database": database,
+                    "public": public,
+                    "private": private,
+                    "sanitized_config_content": sanitized_config_content,
+                    "skip_failing_patches": skip_failing_patches,
+                },
+            )
+            return self.bench._restore_site_job(self.name, reference)
+        except BaseException:
+            try:
+                if reference:
+                    store.discard(reference)
+            finally:
+                raise RegistryCredentialError("Restore Site could not be queued") from None
+
+    def _restore_site(
         self,
         apps,
         mariadb_root_password,
@@ -287,7 +324,26 @@ class Site(Base):
             self.bench.setup_nginx()
             self.bench.server.reload_nginx()
 
-        return self.bench_execute("list-apps")
+        return self.initialization_app_result()
+
+    def initialization_app_result(self):
+        """Return only native app identifiers required by the restore callback."""
+        result = self.bench_execute("list-apps")
+        lines = result["output"].splitlines()
+        names = [line.split()[0] for line in lines if line.strip()]
+        # apps.txt is the native Bench app inventory. Reading its identifiers
+        # must not instantiate App or execute Git merely to validate a restore.
+        with open(self.bench.apps_file) as app_file:
+            available = set(app_file.read().splitlines())
+        if (
+            not names
+            or len(names) != len(set(names))
+            or any(
+                not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name not in available for name in names
+            )
+        ):
+            raise RegistryCredentialError("Restored app identity could not be verified")
+        return {"output": "\n".join(names)}
 
     @job("Migrate Site")
     def migrate_job(self, skip_failing_patches=False, activate=True):
@@ -702,7 +758,13 @@ class Site(Base):
 
     @step("Set Administrator Password")
     def set_admin_password(self, password):
-        return self.bench_execute(f"set-admin-password {password}")
+        return self.bench._site_cli_execute(
+            {
+                "operation": "set-admin-password",
+                "name": self.name,
+                "admin_password": password,
+            }
+        )
 
     @step("Wait for Enqueued Jobs")
     def wait_till_ready(self):
@@ -1016,20 +1078,41 @@ print(">>>" + frappe.session.sid + "<<<")
             return True
         return value == "1"
 
-    @job("Backup Site", priority="backup")
-    def backup_job(  # noqa: C901
+    def backup_job(
         self,
         with_files=False,
         offsite=None,
         keep_files_locally_after_offsite_backup: bool = False,
         stream: bool = False,
     ):
-        # Streaming pipes the dump through a FIFO straight to S3, but it can't
-        # carry an ENCRYPTED backup: Frappe encrypts in a post-dump `gpg -c` pass
-        # that reopens the (now drained, writer-less) FIFO and blocks forever - and
-        # rclone would have uploaded plaintext anyway. So route encrypted sites to
-        # the dump-to-disk + offsite-upload path, which produces a correct
-        # encrypted (`-enc`) offsite backup.
+        store = RegistryCredentialStore(self.bench.server.directory)
+        reference = None
+        try:
+            reference = store.store_auth(
+                "site-backup",
+                {"bench": self.bench.name, "site": self.name},
+                {
+                    "with_files": with_files,
+                    "offsite": offsite,
+                    "keep_files_locally_after_offsite_backup": keep_files_locally_after_offsite_backup,
+                    "stream": stream,
+                },
+            )
+            return self.bench._backup_site_job(self.name, reference)
+        except BaseException:
+            try:
+                if reference:
+                    store.discard(reference)
+            finally:
+                raise RegistryCredentialError("Backup Site could not be queued") from None
+
+    def _backup_site(  # noqa: C901
+        self,
+        with_files=False,
+        offsite=None,
+        keep_files_locally_after_offsite_backup: bool = False,
+        stream: bool = False,
+    ):
         encrypted = self.backup_encryption_enabled
 
         # Stream straight to S3 only when explicitly requested and a local copy
@@ -1222,7 +1305,8 @@ print(">>>" + frappe.session.sid + "<<<")
                                     "0",
                                     # Chunk size caps BOTH the in-memory buffer AND the max object size
                                     # (chunk x 10,000 parts), so it's picked per object by
-                                    # pick_stream_chunk_size() from the estimated artifact size and total RAM.
+                                    # pick_stream_chunk_size() uses the estimated artifact size
+                                    # and total RAM.
                                     # Safe to hold in memory only because upload-concurrency stays 1.
                                     "--s3-chunk-size",
                                     chunk_size,
@@ -1503,7 +1587,7 @@ print(">>>" + frappe.session.sid + "<<<")
                     timeout=120,
                 )
                 if listing.returncode != 0:
-                    print(f"rclone lsjson failed for {s3_name}: {listing.stderr.decode()}")
+                    _backup_diagnostic(f"rclone lsjson failed for {s3_name}: {listing.stderr.decode()}")
                     return 0
                 entries = json.loads(listing.stdout.decode() or "[]")
                 return entries[0]["Size"] if entries else 0
@@ -1514,7 +1598,7 @@ print(">>>" + frappe.session.sid + "<<<")
                 OSError,
                 subprocess.TimeoutExpired,
             ) as e:
-                print(f"Could not determine uploaded size for {s3_name}: {e}")
+                _backup_diagnostic(f"Could not determine uploaded size for {s3_name}: {e}")
                 return 0
 
         backup_files = {}

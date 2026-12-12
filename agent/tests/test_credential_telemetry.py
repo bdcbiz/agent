@@ -44,7 +44,16 @@ class TestCredentialTelemetry(unittest.TestCase):
         self.client.flush()
 
     def test_protected_http_bodies_are_dropped_before_transport(self):
-        for path in ("/server/push-images", "/server/pull-images", "/benches/synthetic/update_inplace"):
+        for path in (
+            "/server/push-images",
+            "/server/pull-images",
+            "/benches/synthetic/update_inplace",
+            "/benches",
+            "/benches/synthetic/sites",
+            "/benches/synthetic/sites/restore",
+            "/benches/synthetic/sites/synthetic.invalid/restore",
+            "/benches/synthetic/sites/synthetic.invalid/backup",
+        ):
             self.emit(
                 {"message": "synthetic", "request": {"url": "http://localhost" + path, "data": SENTINEL}}
             )
@@ -57,6 +66,17 @@ class TestCredentialTelemetry(unittest.TestCase):
             ("agent.bench", "_update_inplace_job"),
             ("agent.git_auth", "prepare_apps"),
             ("agent.registry_credentials", "store_auth"),
+            ("agent.web", "new_bench"),
+            ("agent.server", "new_bench"),
+            ("agent.server", "_new_bench_job"),
+            ("agent.server", "bench_init"),
+            ("agent.bench", "new_site"),
+            ("agent.bench", "_new_site_job"),
+            ("agent.bench", "_new_site_from_backup_job"),
+            ("agent.bench", "_restore_site_job"),
+            ("agent.bench", "_backup_site_job"),
+            ("agent.site", "restore_site"),
+            ("agent.site", "backup_site"),
         ]
         for module, function in cases:
             self.emit(
@@ -108,6 +128,25 @@ class TestCredentialTelemetry(unittest.TestCase):
         self.assertEqual(len(self.client.transport.envelopes), 1)
         self.assertNotIn(SENTINEL.encode(), b"".join(self.client.transport.envelopes))
 
+    def test_required_site_and_recovery_routes_are_explicitly_protected(self):
+        for path in (
+            "/benches/synthetic/sites",
+            "/benches/synthetic/sites/restore",
+            "/benches/synthetic/sites/synthetic.invalid/restore",
+            "/benches/synthetic/sites/synthetic.invalid/backup",
+            "/benches/synthetic/recover_update_inplace",
+        ):
+            self.emit({"request": {"url": "http://localhost" + path, "data": SENTINEL}})
+        for function in (
+            "_new_site_job",
+            "_new_site_from_backup_job",
+            "_restore_site_job",
+            "_backup_site_job",
+            "recover_update_inplace",
+        ):
+            self.emit({"transaction": "agent.bench.Bench." + function, "extra": {"secret": SENTINEL}})
+        self.assertEqual(self.client.transport.envelopes, [])
+
     def test_same_function_name_in_unrelated_module_is_not_suppressed(self):
         event = {
             "exception": {
@@ -124,6 +163,12 @@ class TestCredentialTelemetry(unittest.TestCase):
             for name in (
                 "agent.server.Server._pull_docker_images_job",
                 "agent.bench.Bench._update_inplace_job",
+                "agent.server.Server._new_bench_job",
+                "new_bench",
+                "agent.bench.Bench._new_site_job",
+                "agent.bench.Bench._new_site_from_backup_job",
+                "agent.bench.Bench._restore_site_job",
+                "agent.bench.Bench._backup_site_job",
             ):
                 with sentry_sdk.start_transaction(name=name) as transaction:
                     transaction.set_data("synthetic", SENTINEL)
@@ -134,6 +179,32 @@ class TestCredentialTelemetry(unittest.TestCase):
         with sentry_sdk.isolation_scope() as scope:
             scope.set_client(self.client)
             with sentry_sdk.start_transaction(name="agent.unrelated.safe_operation"):
+                pass
+        self.client.flush()
+        self.assertEqual(len(self.client.transport.envelopes), 1)
+
+    def test_actual_sdk_bare_worker_transactions_drop_signed_query_spans(self):
+        with sentry_sdk.isolation_scope() as scope:
+            scope.set_client(self.client)
+            for name in (
+                "_new_bench_job",
+                "_new_site_job",
+                "_new_site_from_backup_job",
+                "_restore_site_job",
+                "_backup_site_job",
+            ):
+                with sentry_sdk.start_transaction(name=name) as transaction:  # noqa: SIM117
+                    with transaction.start_child(
+                        op="http.client", description="GET synthetic.invalid"
+                    ) as span:
+                        span.set_data("http.query", "signature=" + SENTINEL)
+        self.client.flush()
+        self.assertEqual(self.client.transport.envelopes, [])
+
+    def test_similar_unselected_transaction_name_is_not_suppressed(self):
+        with sentry_sdk.isolation_scope() as scope:
+            scope.set_client(self.client)
+            with sentry_sdk.start_transaction(name="_restore_site_job_unrelated"):
                 pass
         self.client.flush()
         self.assertEqual(len(self.client.transport.envelopes), 1)

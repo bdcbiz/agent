@@ -34,7 +34,11 @@ from agent.job import Job, Step, job, step
 from agent.local_patches import guard_update
 from agent.nfs_handler import NFSHandler
 from agent.patch_handler import run_patches
-from agent.registry_credentials import RegistryCredentialStore
+from agent.registry_credentials import (
+    RegistryCredentialError,
+    RegistryCredentialStore,
+    private_new_bench_execution,
+)
 from agent.site import Site
 from agent.utils import get_supervisor_processes_status, is_registry_healthy
 
@@ -167,7 +171,6 @@ class Server(Base):
             "config": self.config,
         }
 
-    @job("New Bench", priority="low")
     def new_bench(
         self,
         name,
@@ -176,14 +179,44 @@ class Server(Base):
         registry,
         mounts=None,
     ):
-        self.docker_login(registry)
-        self.bench_init(name, bench_config, registry)
-        bench = Bench(name, self, mounts=mounts)
-        bench.update_config(common_site_config, bench_config)
-        if bench.bench_config.get("single_container"):
-            bench.generate_supervisor_config()
-        bench.deploy()
-        bench.setup_nginx()
+        RegistryCredentialStore.validate_registry(registry)
+        store = RegistryCredentialStore(self.directory)
+        reference = store.store_auth(
+            "bench-new",
+            {"name": name},
+            {
+                "bench_config": bench_config,
+                "common_site_config": common_site_config,
+                "registry": registry,
+                "mounts": mounts,
+            },
+        )
+        try:
+            return self._new_bench_job(name, reference)
+        except BaseException:
+            try:
+                store.discard(reference)
+            finally:
+                raise RegistryCredentialError("New Bench could not be queued") from None
+
+    @job("New Bench", priority="low")
+    def _new_bench_job(self, name, credential_reference):
+        with private_new_bench_execution():
+            payload = RegistryCredentialStore(self.directory).consume_auth(
+                "bench-new", {"name": name}, credential_reference
+            )
+            registry = payload["registry"]
+            bench_config = payload["bench_config"]
+            common_site_config = payload["common_site_config"]
+            mounts = payload["mounts"]
+            self.docker_login(registry)
+            self.bench_init(name, bench_config, registry)
+            bench = Bench(name, self, mounts=mounts)
+            bench.update_config(common_site_config, bench_config)
+            if bench.bench_config.get("single_container"):
+                bench.generate_supervisor_config()
+            bench.deploy()
+            bench.setup_nginx()
 
     def container_exists(self, name: str, max_retries: int = 3):
         """

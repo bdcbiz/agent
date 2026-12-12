@@ -24,6 +24,7 @@ from rq.job import Job as RQJob
 
 from agent.callbacks import callback
 from agent.redact import redact_call_arguments
+from agent.registry_credentials import initialization_execution_is_private, initialization_operation
 
 if TYPE_CHECKING:
     from agent.base import Base
@@ -171,13 +172,25 @@ def step(name):
         try:
             result = wrapped(*args, **kwargs)
         except AgentException as e:
+            if initialization_execution_is_private():
+                data = {"status": "Failure", "output": initialization_operation() + " step failed"}
+                instance.step_record.failure(data)
+                raise AgentException(data) from None
             instance.step_record.failure(e.data)
             raise e
         except Exception as e:
+            if initialization_execution_is_private():
+                data = {"status": "Failure", "output": initialization_operation() + " step failed"}
+                instance.step_record.failure(data)
+                raise AgentException(data) from None
             instance.step_record.failure({"traceback": "".join(traceback.format_exc())})
             raise e
         else:
-            instance.step_record.success(result)
+            instance.step_record.success(
+                {"status": "Success", "output": initialization_operation() + " step completed"}
+                if initialization_execution_is_private()
+                else result
+            )
         finally:
             instance.step_record = None
         return result

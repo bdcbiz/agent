@@ -11,6 +11,8 @@ import secrets
 import stat
 import time
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,11 +20,88 @@ MAX_AGE = 600
 MAX_RECORDS = 128
 MAX_BYTES = 65536
 REFERENCE = re.compile(r"[a-f0-9]{64}\.enc\Z")
-PURPOSES = frozenset({"registry-push", "registry-pull", "bench-inplace"})
+PURPOSES = frozenset(
+    {
+        "registry-push",
+        "registry-pull",
+        "bench-inplace",
+        "bench-new",
+        "site-new",
+        "site-new-backup",
+        "site-restore",
+        "site-backup",
+    }
+)
+INITIALIZATION_OPERATIONS = frozenset(
+    {
+        "New Bench",
+        "New Site",
+        "New Site from Backup",
+        "Restore Site",
+        "Backup Site",
+    }
+)
+_PRIVATE_INITIALIZATION = ContextVar("agent_private_initialization_execution", default=None)
 
 
 class RegistryCredentialError(RuntimeError):
     pass
+
+
+def new_bench_execution_is_private():
+    return initialization_operation() == "New Bench"
+
+
+def initialization_operation():
+    return _PRIVATE_INITIALIZATION.get()
+
+
+def initialization_execution_is_private():
+    return initialization_operation() is not None
+
+
+def initialization_preserves_output():
+    # Existing Site workflows parse SQL/installed-app output in memory.
+    return initialization_operation() in INITIALIZATION_OPERATIONS - {"New Bench"}
+
+
+def private_initialization_data(data):
+    """Allow only fixed labels and typed status/timing metadata to persist."""
+    operation = initialization_operation()
+    if operation is None:
+        return data
+    status = data.get("status")
+    if not isinstance(status, str) or status not in {"Pending", "Running", "Success", "Failure"}:
+        status = "Running"
+    result = {"command": operation + " command", "status": status, "output": operation + " operation"}
+    for key in ("start", "end", "duration"):
+        if isinstance(data.get(key), (datetime, timedelta, int, float)):
+            result[key] = data[key]
+    if data.get("returncode") is None or type(data.get("returncode")) is int:
+        result["returncode"] = data.get("returncode")
+    return result
+
+
+@contextmanager
+def private_initialization_execution(operation):
+    """A fixed operation scope; never accept names/configuration as labels."""
+    if operation not in INITIALIZATION_OPERATIONS:
+        raise RegistryCredentialError("Private initialization operation is invalid")
+    token = _PRIVATE_INITIALIZATION.set(operation)
+    try:
+        yield
+    except BaseException:
+        # Native Job/RQ exception serialization happens after this scope exits.
+        raise RegistryCredentialError(operation + " initialization failed") from None
+    finally:
+        _PRIVATE_INITIALIZATION.reset(token)
+
+
+@contextmanager
+def private_new_bench_execution():
+    """Protect only synchronous New Bench execution; never change another task."""
+    with private_initialization_execution("New Bench"):
+        yield
 
 
 def _check_private(info, mode):

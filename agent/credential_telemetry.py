@@ -20,6 +20,19 @@ PROTECTED_FUNCTIONS = frozenset(
         "docker_login",
         "_update_inplace_job",
         "pull_app_changes",
+        "new_bench",
+        "_new_bench_job",
+        "bench_init",
+        "establish_connection_with_registry",
+        "new_site",
+        "_new_site_job",
+        "new_site_from_backup",
+        "_new_site_from_backup_job",
+        "restore_site",
+        "_restore_site_job",
+        "backup_site",
+        "_backup_site_job",
+        "recover_update_inplace",
     }
 )
 PROTECTED_MODULES = frozenset({"agent.registry_credentials", "agent.git_auth"})
@@ -32,9 +45,15 @@ def _protected_path(value):
         path = urlsplit(value).path
     except ValueError:
         return False
-    if path in ("/server/push-images", "/server/pull-images"):
+    if path in ("/server/push-images", "/server/pull-images", "/benches"):
         return True
-    return path.startswith("/benches/") and path.endswith("/update_inplace")
+    parts = path.strip("/").split("/")
+    if len(parts) >= 3 and parts[0] == "benches" and parts[2] == "sites":
+        if len(parts) == 3 or (len(parts) == 4 and parts[3] == "restore"):
+            return True
+        if len(parts) == 5 and parts[4] in {"restore", "backup"}:
+            return True
+    return path.startswith("/benches/") and path.endswith(("/update_inplace", "/recover_update_inplace"))
 
 
 def _protected_frame(frame):
@@ -45,7 +64,7 @@ def _protected_frame(frame):
     ):
         return True
     return (
-        module in ("agent.web", "agent.server", "agent.bench")
+        module in ("agent.web", "agent.server", "agent.bench", "agent.site")
         and frame.get("function") in PROTECTED_FUNCTIONS
     )
 
@@ -53,9 +72,24 @@ def _protected_frame(frame):
 def _protected_transaction(transaction):
     if not isinstance(transaction, str):
         return False
-    if transaction in {"push_docker_images_to_registry", "pull_docker_images", "update_inplace"}:
+    if transaction in {
+        "push_docker_images_to_registry",
+        "pull_docker_images",
+        "update_inplace",
+        "new_bench",
+        "new_site",
+        "new_site_from_backup",
+        "restore_site",
+        "backup_site",
+        "recover_update_inplace",
+        "_new_bench_job",
+        "_new_site_job",
+        "_new_site_from_backup_job",
+        "_restore_site_job",
+        "_backup_site_job",
+    }:
         return True
-    return transaction.startswith(("agent.server.", "agent.bench.", "agent.web.")) and (
+    return transaction.startswith(("agent.server.", "agent.bench.", "agent.web.", "agent.site.")) and (
         transaction.rsplit(".", 1)[-1] in PROTECTED_FUNCTIONS
     )
 

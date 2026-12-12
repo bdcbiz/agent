@@ -1708,7 +1708,14 @@ def agent_jobs(id=None, ids=None):
 @application.route("/update", methods=["POST"])
 def update_agent():
     data = request.json
-    Server().update_agent_web(url=data.get("url"), branch=data.get("branch"))
+    Server().update_agent_web(
+        url=data.get("url"),
+        branch=data.get("branch"),
+        # Opt-in, never sent by Press's Update Agent button. Without it an update
+        # that would discard locally-carried commits is refused. See
+        # agent/local_patches.py.
+        discard_local_patches=bool(data.get("discard_local_patches")),
+    )
     return {"message": "Success"}
 
 

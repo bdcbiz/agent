@@ -19,9 +19,11 @@ luxury: on a branch server uid 1000 is often already a human's desktop account,
 ===================================  ==========  ==========  ==============================================
 Step                                 Writer      Blocked     Symptom
 ===================================  ==========  ==========  ==============================================
-``Initialize Bench`` (``cp -LR``)    container   host dirs   ``cp: cannot create directory 'configmount/./pids'``
+``Initialize Bench`` (``cp -LR``)    container   host dirs   ``cp: cannot create directory\
+ 'configmount/./pids'``
 ``Update Bench Configuration``       agent       container   ``PermissionError: config/redis-queue.conf``
-``New Site`` (``bench new-site``)    container   agent file  ``PermissionError: './sites/common_site_config.json'``
+``New Site`` (``bench new-site``)    container   agent file  ``PermissionError:\
+ './sites/common_site_config.json'``
 ===================================  ==========  ==========  ==============================================
 
 Why not just renumber, or just pass ``--user``
@@ -104,7 +106,7 @@ def never_raises(func):
     def wrapper(*args, **kwargs):
         try:
             return func(*args, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - deliberate
+        except Exception as exc:  # Deliberate broad exception boundary.
             _log(f"{func.__name__} failed, continuing: {exc!r}")
             return None
 
@@ -263,7 +265,7 @@ def copy_out_run_args() -> str:
     """
     try:
         return "" if is_aligned() else "--user 0:0 "
-    except Exception:  # noqa: BLE001 - must never break a deploy
+    except Exception:  # Must never break a deploy.
         return ""
 
 
@@ -289,7 +291,7 @@ def copy_out_command(source: str, mount: str) -> str:
             return f"cp -LR {source}/. {mount}"
         host_uid, host_gid = host_identity()
         return f'bash -c "cp -LR {source}/. {mount} && chown -R {host_uid}:{host_gid} {mount}"'
-    except Exception:  # noqa: BLE001
+    except Exception:  # Deliberate broad exception boundary.
         return f"cp -LR {source}/. {mount}"
 
 
@@ -470,7 +472,10 @@ def install_reconciler(benches_directory: str, repo_directory: str, python: str)
 
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        print("usage: python -m agent.uid_compat {describe|reconcile <dir>|install-reconciler <dir> <repo> <python>}")
+        print(
+            "usage: python -m agent.uid_compat "
+            "{describe|reconcile <dir>|install-reconciler <dir> <repo> <python>}"
+        )
         return 2
     command = argv[1]
     if command == "describe":

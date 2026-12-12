@@ -325,6 +325,20 @@ class ContextManager(Base, JobMixin):
         self._inject_additional_packages(additional_packages)
 
 
+def parse_version_spec(expected: str):
+    """Parse a version requirement written in either PEP 440 or npm syntax.
+
+    requires-python in pyproject.toml is PEP 440 (">=3.10,<3.15"), which only
+    SimpleSpec understands. engines in package.json is an npm range
+    ("^20.19.0 || >=22.12.0"), which only NpmSpec understands. SimpleSpec is
+    tried first because NpmSpec rejects comma separated PEP 440 clauses.
+    """
+    try:
+        return sv.SimpleSpec(expected)
+    except ValueError:
+        return sv.NpmSpec(expected)
+
+
 @dataclass
 class ValidationManager(Base, JobMixin):
     _job_context: JobContext
@@ -361,7 +375,7 @@ class ValidationManager(Base, JobMixin):
             actual += ".0"
 
         sv_actual = sv.Version(actual)
-        sv_expected = sv.SimpleSpec(expected)
+        sv_expected = parse_version_spec(expected)
 
         return sv_actual in sv_expected
 
@@ -440,7 +454,7 @@ class ValidationManager(Base, JobMixin):
     def _check_frappe_dependencies(self, app: str, frappe_deps: dict[str, str]):
         for dep_app, expected in frappe_deps.items():
             actual = self._get_app_version(dep_app)
-            if not actual or sv.Version(actual) in sv.SimpleSpec(expected):
+            if not actual or sv.Version(actual) in parse_version_spec(expected):
                 continue
 
             # Do not change args without updating deploy_notifications.py

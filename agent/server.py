@@ -6,12 +6,13 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
 from contextlib import suppress
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit, urlunsplit
 
 import psutil
 from jinja2 import Environment, PackageLoader
@@ -30,8 +31,10 @@ from agent.base import AgentException, Base
 from agent.bench import Bench
 from agent.exceptions import BenchNotExistsException, RegistryDownException
 from agent.job import Job, Step, job, step
+from agent.local_patches import guard_update
 from agent.nfs_handler import NFSHandler
 from agent.patch_handler import run_patches
+from agent.registry_credentials import RegistryCredentialStore
 from agent.site import Site
 from agent.utils import get_supervisor_processes_status, is_registry_healthy
 
@@ -65,10 +68,28 @@ class Server(Base):
         return self.config.get("backup_workers", 1)
 
     def docker_login(self, registry):
-        url = shlex.quote(registry["url"])
-        username = shlex.quote(registry["username"])
-        password = shlex.quote(registry["password"])
-        return self.execute(f"docker login -u {username} -p {password} {url}")
+        # Never put the password in argv, command logs, errors or reflected output.
+        RegistryCredentialStore.validate_registry(registry)
+        data = {"command": "docker login --password-stdin", "output": "", "status": "Failure"}
+        try:
+            result = subprocess.run(
+                ["docker", "login", "--username", registry["username"], "--password-stdin", registry["url"]],
+                input=registry["password"],
+                text=True,
+                capture_output=True,
+                cwd=self.directory,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            data["output"] = "Registry authentication could not complete"
+            raise AgentException(data) from None
+        data["returncode"] = result.returncode
+        if result.returncode:
+            data["output"] = "Registry authentication failed"
+            raise AgentException(data)
+        data.update(status="Success", output="Login Succeeded")
+        return data
 
     def docker_inspect_manifest(self, image_tag: str):
         try:
@@ -243,15 +264,20 @@ class Server(Base):
             self.disable_production_on_bench(bench_name)
             self._move_bench_to_archived_directory(bench_name)
 
-    @job("Push Images to Registry")
     def push_images_to_registry(self, images: list[str], registry_settings: dict[str, str]) -> None:
-        return self._push_images_to_registry(images, registry_settings)
+        store = RegistryCredentialStore(self.directory)
+        reference = store.store(images, registry_settings)
+        try:
+            return self._push_images_to_registry_job(images, reference)
+        except BaseException:
+            store.discard(reference)
+            raise
 
     @step("Push Images to Registry")
     def _push_images_to_registry(self, images: list[str], registry_settings: dict[str, str]) -> None:
         self.docker_login(registry_settings)
         for image in images:
-            self.execute(f"docker push {shlex.quote(image)}")
+            self._registry_image_command("push", image)
 
     @job("Remove Redis Localhost Bind")
     def remove_redis_localhost_bind(self):
@@ -742,17 +768,23 @@ class Server(Base):
             env=env,
         )
 
-    @job("Pull Docker Images", priority="high")
     def pull_docker_images(self, image_tags: list[str], registry: dict[str, str]) -> None:
-        self._pull_docker_images(image_tags, registry)
+        RegistryCredentialStore._scope(image_tags)
+        RegistryCredentialStore.validate_registry(registry)
+        store = RegistryCredentialStore(self.directory)
+        reference = store.store_auth("registry-pull", {"images": image_tags}, registry)
+        try:
+            return self._pull_docker_images_job(image_tags, reference)
+        except BaseException:
+            store.discard(reference)
+            raise
 
     @step("Pull Docker Images")
     def _pull_docker_images(self, image_tags: list[str], registry: dict[str, str]) -> None:
         self.docker_login(registry)
 
         for image_tag in image_tags:
-            command = f"docker pull {shlex.quote(image_tag)}"
-            self.execute(command, directory=self.directory)
+            self._registry_image_command("pull", image_tag)
 
     @job("Reload NGINX")
     def restart_nginx(self):
@@ -914,9 +946,12 @@ class Server(Base):
     def step_record(self, value):
         self.step = value
 
-    def update_agent_web(self, url=None, branch="master"):
+    def update_agent_web(self, url=None, branch="master", discard_local_patches=False):
         branch = branch or "master"
         directory = os.path.join(self.directory, "repo")
+        # Before anything is mutated: an update checks out the upstream branch and
+        # would take this estate's local commits with it. See agent/local_patches.py.
+        guard_update(directory, self.directory, discard_local_patches=discard_local_patches)
         self.execute("git reset --hard", directory=directory)
         self.execute("git clean -fd", directory=directory)
         if url:
@@ -952,9 +987,13 @@ class Server(Base):
         restart_web_workers=True,
         skip_repo_setup=False,
         skip_patches=False,
+        discard_local_patches=False,
     ):
         directory = os.path.join(self.directory, "repo")
         if not skip_repo_setup:
+            # Same guard as the web path: refuse before the checkout that would
+            # drop the fleet patches. See agent/local_patches.py.
+            guard_update(directory, self.directory, discard_local_patches=discard_local_patches)
             self.execute("git reset --hard", directory=directory)
             self.execute("git clean -fd", directory=directory)
             self.execute("git fetch upstream", directory=directory)
@@ -1073,7 +1112,7 @@ class Server(Base):
         return {
             "commit": self.execute("git rev-parse HEAD", directory=directory)["output"],
             "status": self.execute("git status --short", directory=directory)["output"],
-            "upstream": self.execute("git remote get-url upstream", directory=directory)["output"],
+            "upstream": self._upstream_url(directory),
             "show": self.execute("git show", directory=directory)["output"],
             "python": platform.python_version(),
             "services": get_supervisor_processes_status(),
@@ -1351,3 +1390,91 @@ class Server(Base):
             if "*" in host:
                 wildcards.append(host.strip("*."))
         return wildcards
+
+    @job("Push Images to Registry")
+    def _push_images_to_registry_job(self, images: list[str], credential_reference: str) -> None:
+        registry = RegistryCredentialStore(self.directory).consume(images, credential_reference)
+        return self._push_images_to_registry(images, registry)
+
+    def _registry_image_command(self, action, image):
+        # Docker may reflect authentication material even when argv is clean.
+        # Image command output has no native callback contract; discard it before
+        # Base.execute/Redis/Job.failure can publish raw bytes.
+        if action not in ("push", "pull"):
+            raise AgentException({"status": "Failure", "output": "Image operation is invalid"})
+        data = {"command": "docker " + action, "status": "Failure", "output": "Image operation failed"}
+        try:
+            with subprocess.Popen(
+                ["docker", action, image],
+                cwd=self.directory,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            ) as process:
+                try:
+                    returncode = process.wait(timeout=1200)
+                except BaseException:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    raise
+        except (OSError, subprocess.TimeoutExpired):
+            raise AgentException(data) from None
+        if returncode:
+            raise AgentException(data)
+        return {"command": "docker " + action, "status": "Success", "output": "Image operation succeeded"}
+
+    @job("Pull Docker Images", priority="high")
+    def _pull_docker_images_job(self, image_tags: list[str], credential_reference: str) -> None:
+        registry = RegistryCredentialStore(self.directory).consume_auth(
+            "registry-pull", {"images": image_tags}, credential_reference
+        )
+        return self._pull_docker_images(image_tags, registry)
+
+    @staticmethod
+    def _redact_url_credentials(url: str) -> str:
+        """Return HTTP(S) repository metadata without authentication material."""
+        try:
+            parsed = urlsplit(url or "")
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                return ""
+            host = parsed.hostname
+            if ":" in host:
+                host = "[" + host + "]"
+            if parsed.port:
+                host += ":" + str(parsed.port)
+            if parsed.password and unquote(parsed.password) in unquote(parsed.path):
+                return ""
+            return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+        except (TypeError, ValueError):
+            return ""
+
+    def _upstream_url(self, directory):
+        """The configured upstream URL, without credentials and without throwing.
+
+        Read through `git config` rather than `git remote get-url` for two
+        reasons. `get-url` applies `url.<...>.insteadOf` rewrites, and this
+        estate's frappe user has one in its global gitconfig that injects a
+        GitHub token -- which this method returns to Press over HTTP, where it
+        is stored and displayed. And `get-url` exits non-zero when the remote is
+        absent, which used to make the whole endpoint 500: every server here was
+        missing the `upstream` remote, so `GET /version` was permanently broken
+        and Press could not read an agent version at all.
+        """
+        # Never put an unredacted local URL through Base.execute logs.
+        env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+        try:
+            result = subprocess.run(
+                ["git", "config", "--no-includes", "--local", "--get", "remote.upstream.url"],
+                cwd=directory,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            return self._redact_url_credentials(result.stdout.strip()) if result.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return ""

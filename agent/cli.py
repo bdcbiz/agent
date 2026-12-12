@@ -36,13 +36,28 @@ def setup():
 @click.option("--restart-redis", default=True)
 @click.option("--skip-repo-setup", default=False)
 @click.option("--skip-patches", default=False)
-def update(restart_web_workers, restart_rq_workers, restart_redis, skip_repo_setup, skip_patches):
+@click.option(
+    "--discard-local-patches",
+    is_flag=True,
+    default=False,
+    help="Take upstream even though it drops commits carried only on this host. "
+    "Refused without this flag; see agent/local_patches.py.",
+)
+def update(
+    restart_web_workers,
+    restart_rq_workers,
+    restart_redis,
+    skip_repo_setup,
+    skip_patches,
+    discard_local_patches,
+):
     Server().update_agent_cli(
         restart_redis=restart_redis,
         restart_rq_workers=restart_rq_workers,
         restart_web_workers=restart_web_workers,
         skip_repo_setup=skip_repo_setup,
         skip_patches=skip_patches,
+        discard_local_patches=discard_local_patches,
     )
 
 

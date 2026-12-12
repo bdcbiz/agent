@@ -27,6 +27,12 @@ urllib3==1.26.18
 Werkzeug==0.16.0
 wrapt==1.16.0
 docker==6.1.2
+# Credential envelopes are runtime functionality on the deployed Python 3.12 estate.
+cryptography==51.0.1
+cffi==2.0.0
+pycparser==2.23
+# Jinja2's native PackageLoader needs pkg_resources; retain the fleet's provider.
+setuptools==80.10.2
 filelock==3.13.1
 sentry-sdk[flask, rq]==2.1.1
 sql_metadata==2.15.0

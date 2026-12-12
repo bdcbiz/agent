@@ -11,7 +11,6 @@ import tempfile
 import traceback
 from contextlib import suppress
 from datetime import datetime, timedelta
-from functools import partial
 from glob import glob
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path, PurePath
@@ -26,8 +25,10 @@ from agent import uid_compat
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
+from agent.git_auth import GitAuthError, job_binding, prepare_apps, pull_in_container
 from agent.job import job, step
 from agent.mariadb_client import password_env
+from agent.registry_credentials import RegistryCredentialStore
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
 
@@ -1129,48 +1130,35 @@ class Bench(Base):
             target = " ".join(programs)
         self.docker_execute(f"supervisorctl {command} {target}")
 
-    @job("Update Bench In Place")
     def update_inplace(
         self,
         sites: list[str],
         image: str,
         apps: list[BenchUpdateApp],
     ):
-        if not (diff_dict := self.pull_app_changes(apps).get("diff")):
-            return
-
-        should_run = get_should_run_update_phase(diff_dict)
-
-        node = should_run["setup_requirements_node"]
-        python = should_run["setup_requirements_python"]
-        if node or python:
-            self.setup_requirements(node, python)
-
-        if should_run["migrate_sites"]:
-            self.migrate_sites(sites)
-
-        if should_run["rebuild_frontend"]:
-            self.rebuild(apps=[app["app"] for app in apps], is_inplace=True)
-
-        # commit container changes
-        self.commit_container_changes(image)
-
-        # restart site
-        self.restart(web_only=False)
+        # This facade runs BEFORE @job persists arguments to SQLite and RQ.
+        try:
+            clean_apps, credentials = prepare_apps(apps)
+            binding = job_binding(self.name, sites, image, clean_apps)
+            store = RegistryCredentialStore(self.server.directory)
+            reference = store.store_auth("bench-inplace", binding, credentials)
+        except GitAuthError:
+            raise AgentException({"output": "In-place Git source metadata is invalid"}) from None
+        try:
+            return self._update_inplace_job(sites, image, clean_apps, reference)
+        except BaseException:
+            store.discard(reference)
+            raise
 
     @step("Pull App Changes")
-    def pull_app_changes(self, apps: list[BenchUpdateApp]):
+    def pull_app_changes(self, apps: list[BenchUpdateApp], credentials):
         res = get_execution_result()
-
-        diff: dict[str, list[str]] = {}
+        try:
+            diff = pull_in_container(self, apps, credentials)
+        except GitAuthError:
+            raise AgentException({"output": "Secure in-place Git failed; checkpoint not permitted"}) from None
         outputs: list[str] = []
-        for app in apps:
-            if not (files := self._pull_app_change(app)):
-                continue
-
-            app_name = app["app"]
-            diff[app_name] = files
-
+        for app_name, files in diff.items():
             output = "\n".join(
                 [
                     app_name,
@@ -1182,35 +1170,6 @@ class Bench(Base):
         res = end_execution(res, "\n\n".join(outputs))
         res["diff"] = diff
         return res
-
-    def _pull_app_change(self, app: BenchUpdateApp) -> list[str]:
-        remote = "inplace"
-        app_path = os.path.join("apps", app["app"])
-        exec = partial(self.docker_execute, subdir=app_path)
-
-        self.set_git_remote(app["app"], app["url"], remote)
-
-        app_path: str = os.path.join("apps", app["app"])
-        new_hash: str = app["hash"]
-        old_hash: str = exec("git rev-parse HEAD")["output"]
-
-        if old_hash == new_hash:
-            # Remove remote, url might be private
-            exec(f"git remote remove {remote}")
-            return []
-
-        # Fetch new hash and get changed files
-        exec(f"git fetch --depth 1 {remote} {new_hash}")
-        diff: str = exec(f"git diff --name-only {old_hash} {new_hash}")["output"]
-
-        # Ensure repo is not dirty and checkout next_hash
-        exec(f"git reset --hard {old_hash}")
-        exec("git clean -fd")
-        exec(f"git checkout {new_hash}")
-
-        # Remove remote, url might be private
-        exec(f"git remote remove {remote}")
-        return [s for s in diff.split("\n") if s]
 
     def set_git_remote(
         self,
@@ -1335,6 +1294,41 @@ class Bench(Base):
             with suppress(Exception):
                 site.generate_theme_files()
             site._disable_maintenance_mode()
+
+    @job("Update Bench In Place")
+    def _update_inplace_job(self, sites, image, apps, credential_reference):
+        try:
+            clean_apps, _ = prepare_apps(apps)
+            if clean_apps != apps:
+                raise GitAuthError("Queued Git metadata must be credential-free")
+            binding = job_binding(self.name, sites, image, apps)
+            credentials = RegistryCredentialStore(self.server.directory).consume_auth(
+                "bench-inplace", binding, credential_reference
+            )
+            diff_dict = self.pull_app_changes(apps, credentials).get("diff")
+        except GitAuthError:
+            raise AgentException({"output": "Secure in-place Git failed; checkpoint not permitted"}) from None
+        if not diff_dict:
+            return
+
+        should_run = get_should_run_update_phase(diff_dict)
+
+        node = should_run["setup_requirements_node"]
+        python = should_run["setup_requirements_python"]
+        if node or python:
+            self.setup_requirements(node, python)
+
+        if should_run["migrate_sites"]:
+            self.migrate_sites(sites)
+
+        if should_run["rebuild_frontend"]:
+            self.rebuild(apps=[app["app"] for app in apps], is_inplace=True)
+
+        # commit container changes
+        self.commit_container_changes(image)
+
+        # restart site
+        self.restart(web_only=False)
 
 
 def get_should_run_update_phase(

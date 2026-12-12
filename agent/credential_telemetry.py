@@ -1,0 +1,84 @@
+"""Keep credential-bearing operations out of exception telemetry.
+
+Safe error messages do not make traceback locals or HTTP request bodies safe.
+Unrelated Agent events retain the native SDK behavior.
+"""
+
+from urllib.parse import urlsplit
+
+PROTECTED_FUNCTIONS = frozenset(
+    {
+        "push_docker_images_to_registry",
+        "pull_docker_images",
+        "update_inplace",
+        "push_images_to_registry",
+        "_push_images_to_registry_job",
+        "_push_images_to_registry",
+        "_pull_docker_images_job",
+        "_pull_docker_images",
+        "_registry_image_command",
+        "docker_login",
+        "_update_inplace_job",
+        "pull_app_changes",
+    }
+)
+PROTECTED_MODULES = frozenset({"agent.registry_credentials", "agent.git_auth"})
+
+
+def _protected_path(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        path = urlsplit(value).path
+    except ValueError:
+        return False
+    if path in ("/server/push-images", "/server/pull-images"):
+        return True
+    return path.startswith("/benches/") and path.endswith("/update_inplace")
+
+
+def _protected_frame(frame):
+    module = frame.get("module", "")
+    filename = (frame.get("filename") or "").replace("\\", "/")
+    if module in PROTECTED_MODULES or filename.endswith(
+        ("/agent/registry_credentials.py", "/agent/git_auth.py")
+    ):
+        return True
+    return (
+        module in ("agent.web", "agent.server", "agent.bench")
+        and frame.get("function") in PROTECTED_FUNCTIONS
+    )
+
+
+def _protected_transaction(transaction):
+    if not isinstance(transaction, str):
+        return False
+    if transaction in {"push_docker_images_to_registry", "pull_docker_images", "update_inplace"}:
+        return True
+    return transaction.startswith(("agent.server.", "agent.bench.", "agent.web.")) and (
+        transaction.rsplit(".", 1)[-1] in PROTECTED_FUNCTIONS
+    )
+
+
+def _event_stacks(event):
+    stacks = [event.get("stacktrace") or {}]
+    for value in (event.get("exception") or {}).get("values", []):
+        stacks.append(value.get("stacktrace") or {})
+    for thread in (event.get("threads") or {}).get("values", []):
+        stacks.append(thread.get("stacktrace") or {})
+    return stacks
+
+
+def credential_before_send(event, hint):
+    """Discard whole protected events before SDK serialization/transport."""
+    if not isinstance(event, dict):
+        return None
+    if _protected_path((event.get("request") or {}).get("url")) or _protected_transaction(
+        event.get("transaction")
+    ):
+        return None
+    for stack in _event_stacks(event):
+        for frame in stack.get("frames", []):
+            if _protected_frame(frame):
+                return None
+    return event

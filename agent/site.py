@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import json
 import os
 import re
@@ -799,6 +800,8 @@ class Site(Base):
     @step("Backup Site Tables")
     def tablewise_backup(self):
         tables = self.tables
+        if not tables or any(not self._valid_inplace_table(table) for table in tables):
+            raise AgentException({"output": "Invalid migration backup inventory"})
         with open(self.previous_tables_file, "w") as ptf:
             json.dump(tables, ptf, indent=4, sort_keys=True)
 
@@ -905,6 +908,68 @@ class Site(Base):
 
         dropped_tables = self.drop_new_tables()
         data.update(dropped_tables)
+        return data
+
+    def validate_inplace_backup(self):
+        """Fail before any recovery SQL if a full migration snapshot is incomplete."""
+        if os.path.islink(self.previous_tables_file) or os.path.islink(self.backup_directory):
+            raise AgentException({"output": "Invalid in-place recovery snapshot"})
+        tables = self.previous_tables
+        if (
+            not isinstance(tables, list)
+            or not tables
+            or any(not self._valid_inplace_table(table) for table in tables)
+            or len(set(tables)) != len(tables)
+        ):
+            raise AgentException({"output": "Invalid in-place recovery inventory"})
+        for table in tables:
+            path = os.path.join(self.backup_directory, f"{table}.sql.gz")
+            if os.path.islink(path) or not os.path.isfile(path):
+                raise AgentException({"output": "Incomplete in-place recovery snapshot"})
+            # Read to EOF to verify gzip integrity before restoring any table.
+            with gzip.open(path, "rb") as snapshot:
+                if not snapshot.read(1):
+                    raise AgentException({"output": "Empty in-place recovery snapshot"})
+                while snapshot.read(1024 * 1024):
+                    pass
+        return tables
+
+    @staticmethod
+    def _valid_inplace_table(table):
+        return (
+            isinstance(table, str)
+            and bool(table)
+            and not table.startswith("-")
+            and not any(character in table for character in ("/", "\\", "'", "`", "\x00", "\n", "\r"))
+        )
+
+    def _restore_inplace_backup(self, previous_tables):
+        from agent.registry_credentials import private_initialization_execution
+
+        with private_initialization_execution("Restore Site"):
+            return self._restore_full_inplace_backup(previous_tables)
+
+    def _restore_full_inplace_backup(self, previous_tables):
+        # Patches can update rows without appearing in touched_tables.json.
+        # This route has full snapshots, so restore every pre-migration table.
+        data = {"restored": {}, "dropped": {}}
+        current_tables = self.tables
+        if any(not self._valid_inplace_table(table) for table in current_tables):
+            raise AgentException({"output": "Invalid current recovery inventory"})
+        for table in previous_tables:
+            backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
+            data["restored"][table] = self.execute_db_client(
+                "set -o pipefail && "
+                f"gunzip -c '{backup_file}' | "
+                f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} "
+                f"{self.database}",
+                executable="/bin/bash",
+            )
+        for table in set(current_tables) - set(previous_tables):
+            data["dropped"][table] = self.execute_db_client(
+                f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} "
+                f"{self.database} -e 'DROP TABLE `{table}`'"
+            )
         return data
 
     def drop_new_tables(self):

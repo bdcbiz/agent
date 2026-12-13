@@ -1373,19 +1373,90 @@ class Bench(Base):
             "\n\n".join(outputs),
         )
 
+    def prepare_inplace_migration(self, site_names: list[str]):
+        # Prepare every site before migrating any: recovery covers the whole
+        # bench, including sites whose migration has not started yet.
+        sites = [self.sites[name] for name in site_names]
+        for site in sites:
+            site.enable_maintenance_mode()
+        for site in sites:
+            site.wait_till_ready()
+        for site in sites:
+            with private_initialization_execution("Backup Site"):
+                site.clear_backup_directory()
+                os.chmod(site.backup_directory, 0o700)
+                site.tablewise_backup()
+        self._set_inplace_recovery_phase("ready")
+
+    @property
+    def inplace_recovery_file(self):
+        return Path(self.directory) / ".inplace-recovery.json"
+
+    def _write_inplace_recovery_state(self, state):
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as temporary:
+            try:
+                json.dump(state, temporary)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+                os.replace(temporary.name, self.inplace_recovery_file)
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(temporary.name)
+        directory_fd = os.open(self.directory, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    def _begin_inplace_recovery_state(self, site_names):
+        if not isinstance(site_names, list) or any(not isinstance(name, str) for name in site_names):
+            raise AgentException({"output": "Invalid in-place site scope"})
+        if len(set(site_names)) != len(site_names):
+            raise AgentException({"output": "Duplicate in-place site scope"})
+        # Press forbids a new update on a failed/resetting bench. Never replace
+        # that outstanding operation's recovery provenance on a forced retry.
+        if self.inplace_recovery_file.exists():
+            previous = json.loads(self.inplace_recovery_file.read_text())
+            if previous.get("phase") not in {"complete", "recovered"}:
+                raise AgentException({"output": "Previous in-place recovery is incomplete"})
+        self._write_inplace_recovery_state(
+            {
+                "version": 1,
+                "job_id": self.job_record.model.id,
+                "sites": sorted(site_names),
+                "rollback_image": self.config["docker_image"],
+                "phase": "preparing",
+            }
+        )
+
+    def _set_inplace_recovery_phase(self, phase):
+        state = json.loads(self.inplace_recovery_file.read_text())
+        state["phase"] = phase
+        self._write_inplace_recovery_state(state)
+
+    def _inplace_recovery_state(self, site_names, image):
+        state = json.loads(self.inplace_recovery_file.read_text())
+        if (
+            state.get("version") != 1
+            or type(state.get("job_id")) is not int
+            or state["job_id"] < 1
+            or state.get("sites") != sorted(site_names)
+            or state.get("rollback_image") != image
+            or state.get("phase") not in {"preparing", "ready", "migrating"}
+        ):
+            raise AgentException({"output": "In-place recovery does not match the failed update"})
+        return state
+
     def migrate_site(
         self,
         site: Site,
         skip_search_index: bool = False,
         skip_failing_patches: bool = False,
     ):
-        site._enable_maintenance_mode()
-        res = site._migrate(
+        return site._migrate(
             skip_search_index,
             skip_failing_patches,
         )
-        site._disable_maintenance_mode()
-        return res
 
     @step("Commit Container Changes")
     def commit_container_changes(self, image: str):
@@ -1400,6 +1471,8 @@ class Bench(Base):
         site_names: list[str],
         image: str,
     ):
+        # Old or unbound snapshots must never be treated as this update's data.
+        state = self._inplace_recovery_state(site_names, image) if site_names else None
         self._update_config(bench_config={"docker_image": image})
         sites = [Site(name, self) for name in site_names]
 
@@ -1413,7 +1486,15 @@ class Bench(Base):
         self.deploy()
 
         self.setup_nginx()
-        self.recover_sites(sites)
+        if state and state["phase"] == "migrating":
+            self.recover_sites(sites)
+        if state:
+            # No destructive retry is admissible once any site can be writable.
+            self._set_inplace_recovery_phase("restored")
+        for site in sites:
+            site._disable_maintenance_mode()
+        if state:
+            self._set_inplace_recovery_phase("recovered")
 
     @step("Enable Maintenance Mode")
     def enable_maintenance_mode(self, sites: list[Site]):
@@ -1423,14 +1504,16 @@ class Bench(Base):
 
     @step("Recover Sites")
     def recover_sites(self, sites: list[Site]):
-        for site in sites:
-            site._restore_touched_tables()
+        # Validate all snapshots before the first SQL restore or table drop.
+        inventories = [site.validate_inplace_backup() for site in sites]
+        for site, inventory in zip(sites, inventories):
+            site._restore_inplace_backup(inventory)
             with suppress(Exception):
                 site.generate_theme_files()
-            site._disable_maintenance_mode()
 
     @job("Update Bench In Place")
     def _update_inplace_job(self, sites, image, apps, credential_reference):
+        self._begin_inplace_recovery_state(sites)
         try:
             clean_apps, _ = prepare_apps(apps)
             if clean_apps != apps:
@@ -1443,6 +1526,7 @@ class Bench(Base):
         except GitAuthError:
             raise AgentException({"output": "Secure in-place Git failed; checkpoint not permitted"}) from None
         if not diff_dict:
+            self._set_inplace_recovery_phase("complete")
             return
 
         should_run = get_should_run_update_phase(diff_dict)
@@ -1453,6 +1537,8 @@ class Bench(Base):
             self.setup_requirements(node, python)
 
         if should_run["migrate_sites"]:
+            self.prepare_inplace_migration(sites)
+            self._set_inplace_recovery_phase("migrating")
             self.migrate_sites(sites)
 
         if should_run["rebuild_frontend"]:
@@ -1463,6 +1549,16 @@ class Bench(Base):
 
         # restart site
         self.restart(web_only=False)
+        self._finish_inplace_update(sites, should_run["migrate_sites"])
+
+    def _finish_inplace_update(self, sites, migrated):
+        # A later activation error must not restore old data after an earlier
+        # site was already released to users.
+        self._set_inplace_recovery_phase("committed")
+        if migrated:
+            for name in sites:
+                self.sites[name]._disable_maintenance_mode()
+        self._set_inplace_recovery_phase("complete")
 
 
 def get_should_run_update_phase(

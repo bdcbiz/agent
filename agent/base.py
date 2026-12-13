@@ -360,7 +360,11 @@ class Base:
         )
         if self.skip_output_log:
             data.update({"output": ""})
-        print(json.dumps(data, default=str))
+        serialized = json.dumps(data, default=str)
+        # A disconnected stdout consumer must not interrupt native work or its
+        # authoritative Redis/Step/Job updates. Other failures still propagate.
+        with suppress(BrokenPipeError):
+            print(serialized)
         self.update_redis()
 
     @property

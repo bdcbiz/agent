@@ -67,4 +67,5 @@ def redact_call_arguments(function, args, kwargs) -> tuple[list, dict]:
 
 
 def _is_secret(name: str) -> bool:
-    return "password" in name or "secret" in name
+    # Proxy certificate arguments contain the private key alongside public chains.
+    return "password" in name or "secret" in name or name == "certificate"

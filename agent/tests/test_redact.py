@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from copy import deepcopy
 
 from agent.redact import redact_call_arguments, redact_command, redact_text
 
@@ -53,6 +54,29 @@ class TestRedactCommand(unittest.TestCase):
 
 
 class TestRedactCallArguments(unittest.TestCase):
+    def test_masks_certificate_arguments_without_mutating_delivery_values(self):
+        def add_host(host, target, certificate):
+            pass
+
+        certificate = {"privkey.pem": "synthetic-private-key", "fullchain.pem": "synthetic-chain"}
+        original = deepcopy(certificate)
+        args, kwargs = redact_call_arguments(add_host, ("a.test", "target", certificate), {})
+        self.assertEqual(args, ["a.test", "target", "********"])
+        self.assertEqual(kwargs, {})
+        args, kwargs = redact_call_arguments(add_host, ("a.test", "target"), {"certificate": certificate})
+        self.assertEqual(args, ["a.test", "target"])
+        self.assertEqual(kwargs, {"certificate": "********"})
+        self.assertEqual(certificate, original)
+
+    def test_preserves_public_certificate_identifiers(self):
+        def lookup(certificate_name):
+            pass
+
+        self.assertEqual(
+            redact_call_arguments(lookup, ("synthetic-certificate-id",), {}),
+            (["synthetic-certificate-id"], {}),
+        )
+
     def test_masks_positional_and_keyword_arguments_named_like_secrets(self):
         def reinstall(site, mariadb_root_password, admin_password=None, aws_secret=None):
             pass

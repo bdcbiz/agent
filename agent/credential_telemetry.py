@@ -33,6 +33,9 @@ PROTECTED_FUNCTIONS = frozenset(
         "backup_site",
         "_backup_site_job",
         "recover_update_inplace",
+        "proxy_add_host",
+        "add_host_job",
+        "add_host",
     }
 )
 PROTECTED_MODULES = frozenset({"agent.registry_credentials", "agent.git_auth"})
@@ -45,7 +48,7 @@ def _protected_path(value):
         path = urlsplit(value).path
     except ValueError:
         return False
-    if path in ("/server/push-images", "/server/pull-images", "/benches"):
+    if path in ("/server/push-images", "/server/pull-images", "/benches", "/proxy/hosts"):
         return True
     parts = path.strip("/").split("/")
     if len(parts) >= 3 and parts[0] == "benches" and parts[2] == "sites":
@@ -64,7 +67,7 @@ def _protected_frame(frame):
     ):
         return True
     return (
-        module in ("agent.web", "agent.server", "agent.bench", "agent.site")
+        module in ("agent.web", "agent.server", "agent.bench", "agent.site", "agent.proxy")
         and frame.get("function") in PROTECTED_FUNCTIONS
     )
 
@@ -87,11 +90,14 @@ def _protected_transaction(transaction):
         "_new_site_from_backup_job",
         "_restore_site_job",
         "_backup_site_job",
+        "proxy_add_host",
+        "add_host_job",
+        "add_host",
     }:
         return True
-    return transaction.startswith(("agent.server.", "agent.bench.", "agent.web.", "agent.site.")) and (
-        transaction.rsplit(".", 1)[-1] in PROTECTED_FUNCTIONS
-    )
+    return transaction.startswith(
+        ("agent.server.", "agent.bench.", "agent.web.", "agent.site.", "agent.proxy.")
+    ) and (transaction.rsplit(".", 1)[-1] in PROTECTED_FUNCTIONS)
 
 
 def _event_stacks(event):

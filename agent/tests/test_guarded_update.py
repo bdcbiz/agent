@@ -157,3 +157,80 @@ class GuardedReceiptLifecycleTests(unittest.TestCase):
             self.store.ensure_unreserved()
         with self.assertRaisesRegex(ReceiptRefused, "no successful release"):
             self.store.finalize(self.request, Mock(), Mock())
+
+
+class GuardedWriteReservationTests(unittest.TestCase):
+    def test_server_scope_and_direct_sql_wait_for_verified_release(self):
+        from types import SimpleNamespace
+
+        from agent.inplace_receipt import hold_server_scope
+        from agent.server import Server
+        from agent.site import Site
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "benches"
+            bench_directory = root / "test-bench"
+            bench_directory.mkdir(parents=True)
+            server = object.__new__(Server)
+            server.directory = directory
+            server.benches_directory = str(root)
+            server.config_file = str(Path(directory) / "config.json")
+            Path(server.config_file).write_text('{"benches_directory": "' + str(root) + '"}')
+            bench = SimpleNamespace(directory=str(bench_directory), server=server)
+            site = SimpleNamespace(bench=bench, _run_sql_query=Mock())
+            from agent.inplace_receipt import ReceiptStore, hold_server_writes
+
+            fixture = GuardedReceiptLifecycleTests()
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            ledger = ReceiptStore(bench.directory)
+            with hold_server_scope(server), ledger.update(
+                fixture.request, lambda: {"maintenance": fixture.original}
+            ), self.assertRaises(ReceiptRefused), hold_server_writes(server):
+                self.fail("Global writer entered an active guarded update")
+            with self.assertRaises(ReceiptRefused), hold_server_writes(server):
+                self.fail("Global writer entered before verification")
+            for commit in (False, True):
+                with self.assertRaises(ReceiptRefused):
+                    Site.run_sql_query(site, "CREATE TABLE test (id int)", commit)
+            site._run_sql_query.assert_not_called()
+            ledger.finalize(fixture.request, lambda _: fixture.original, lambda _: None)
+            with hold_server_writes(server), self.assertRaises(ReceiptRefused):
+                Site.run_sql_query(site, "select 1")
+            Site.run_sql_query(site, "select 1")
+            site._run_sql_query.assert_called_once_with("select 1", False, False)
+
+
+class GuardedStandardMountTests(unittest.TestCase):
+    def test_standard_sites_bind_must_match_host_state(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            bench = Mock(spec=Bench)
+            bench._guarded_mount_sources.side_effect = lambda mounts: Bench._guarded_mount_sources(
+                bench, mounts
+            )
+            mounts = []
+            for name in ("sites", "logs", "config"):
+                source = Path(directory) / name
+                source.mkdir()
+                setattr(bench, name + "_directory", str(source))
+                mounts.append(
+                    {
+                        "Destination": "/home/frappe/frappe-bench/" + name,
+                        "Type": "bind",
+                        "Source": str(source),
+                        "RW": True,
+                    }
+                )
+            with patch("agent.bench.subprocess.run", return_value=Mock(returncode=0)) as probe:
+                Bench._verify_guarded_mounts(bench, [], mounts, "fixture")
+                self.assertEqual(3, probe.call_count)
+                for invalid in ({"Source": directory}, {"Type": "volume"}, {"RW": False}):
+                    with self.subTest(invalid=invalid), self.assertRaises(ReceiptRefused):
+                        Bench._verify_guarded_mounts(
+                            bench, [], [{**mounts[0], **invalid}, *mounts[1:]], "fixture"
+                        )
+                with self.assertRaises(ReceiptRefused):
+                    Bench._verify_guarded_mounts(bench, [], [*mounts, mounts[0]], "fixture")
+                self.assertEqual(3, probe.call_count)

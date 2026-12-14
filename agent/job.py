@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import traceback
-from inspect import signature
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import wrapt
@@ -25,7 +25,7 @@ from rq.command import send_stop_job_command
 from rq.job import Job as RQJob
 
 from agent.callbacks import callback
-from agent.inplace_receipt import hold_competing_benches
+from agent.inplace_receipt import hold_bench_write, hold_server_writes
 
 if TYPE_CHECKING:
     from agent.base import Base
@@ -260,36 +260,19 @@ def resolve_job_timeout(*candidates) -> int:
     return DEFAULT_TIMEOUT
 
 
-def _job_bench_directories(instance, wrapped, args, kwargs):
-    from agent.bench import Bench
-    from agent.server import Server
-    from agent.site import Site
-
-    if isinstance(instance, Site):
-        return [instance.bench.directory]
-    if isinstance(instance, Bench):
-        # These own the same reservation for their full operation.
-        if wrapped.__name__ in ("update_inplace_guarded", "guarded_recovery_handoff"):
-            return []
-        return [instance.directory]
-    if not isinstance(instance, Server):
-        return []
-
-    values = signature(wrapped).bind_partial(*args, **kwargs).arguments
-    if wrapped.__name__ in ("force_remove_all_benches", "start_all_benches"):
-        return [bench.directory for bench in instance.benches.values()]
-    names = [values.get(key) for key in ("bench", "source", "target", "destination", "bench_name")]
-    for key in ("benches", "bench_names"):
-        if isinstance(values.get(key), (tuple, list)):
-            names.extend(values[key])
-    return [
-        os.path.join(instance.benches_directory, name)
-        for name in names
-        if isinstance(name, str) and name and name not in (".", "..") and os.path.basename(name) == name
-    ]
+def _write_reservation(scope, instance):
+    if scope == "server":
+        return hold_server_writes(instance)
+    if scope == "bench":
+        return hold_bench_write(instance)
+    if scope == "site":
+        return hold_bench_write(instance.bench)
+    if scope is None:
+        return nullcontext()
+    raise ValueError(f"Unknown Agent job write scope: {scope}")
 
 
-def job(name: str, priority="default", timeout=None, on_success=None, on_failure=None):
+def job(name: str, priority="default", timeout=None, on_success=None, on_failure=None, *, write_scope=None):
     @wrapt.decorator
     def wrapper(wrapped, instance: Base, args, kwargs):
         from agent.base import AgentException
@@ -297,7 +280,7 @@ def job(name: str, priority="default", timeout=None, on_success=None, on_failure
         if get_current_job(connection=connection()):
             instance.job_record.start()
             try:
-                with hold_competing_benches(_job_bench_directories(instance, wrapped, args, kwargs)):
+                with _write_reservation(write_scope, instance):
                     result = wrapped(*args, **kwargs)
             except AgentException as e:
                 instance.job_record.failure(e.data)

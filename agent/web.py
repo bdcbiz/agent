@@ -23,7 +23,13 @@ from agent.database import JSONEncoderForSQLQueryResult
 from agent.database_physical_backup import DatabasePhysicalBackup
 from agent.database_server import DatabaseServer
 from agent.exceptions import BenchNotExistsException, SiteNotExistsException
-from agent.inplace_receipt import ReceiptRefused, ReceiptStore, hold_competing_benches, validate_request
+from agent.inplace_receipt import (
+    ReceiptRefused,
+    ReceiptStore,
+    hold_bench_write,
+    hold_server_writes,
+    validate_request,
+)
 from agent.job import Job as AgentJob
 from agent.job import JobModel, connection
 from agent.minio import Minio
@@ -511,7 +517,9 @@ def get_log(bench, site, log):
 def get_site_sid(bench, site):
     data = request.json or {}
     user = data.get("user") or "Administrator"
-    return {"sid": Server().benches[bench].sites[site].sid(user=user)}
+    current = Server().benches[bench]
+    with hold_bench_write(current):
+        return {"sid": current.sites[site].sid(user=user)}
 
 
 @application.route("/benches", methods=["POST"])
@@ -851,7 +859,9 @@ def database_process_list(bench, site):
 )
 def database_kill_process(bench, site, pid):
     data = request.json
-    Server().benches[bench].sites[site].kill_database_process(pid, data["mariadb_root_password"])
+    current = Server().benches[bench]
+    with hold_bench_write(current):
+        current.sites[site].kill_database_process(pid, data["mariadb_root_password"])
     return {}
 
 
@@ -1725,7 +1735,9 @@ def agent_jobs(id=None, ids=None):
 @application.route("/update", methods=["POST"])
 def update_agent():
     data = request.json
-    Server().update_agent_web(url=data.get("url"), branch=data.get("branch"))
+    server = Server()
+    with hold_server_writes(server):
+        server.update_agent_web(url=data.get("url"), branch=data.get("branch"))
     return {"message": "Success"}
 
 
@@ -1850,6 +1862,11 @@ def patch_app(bench, app):
     return {"job": job}
 
 
+@application.errorhandler(ReceiptRefused)
+def guarded_write_refused(error):
+    return {"output": str(error)}, 409
+
+
 @application.errorhandler(Exception)
 def all_exception_handler(error):
     try:
@@ -1868,7 +1885,7 @@ def all_exception_handler(error):
 def docker_execute(bench: str):
     data = request.json
     _bench = Server().benches[bench]
-    with hold_competing_benches([_bench.directory]):
+    with hold_bench_write(_bench):
         result: ExecuteReturn = _bench.docker_execute(
             command=data.get("command"),
             subdir=data.get("subdir"),

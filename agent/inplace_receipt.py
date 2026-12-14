@@ -1,6 +1,7 @@
 """Persistent, single-consumer recovery evidence. Never runs a restore."""
 
 import copy
+import fcntl
 import json
 import os
 import re
@@ -219,6 +220,54 @@ class ReceiptStore:
                 record["phase"] = "finished"
                 self._write(record)
             return {"maintenance": verify_runtime(record), "outcome": "released"}
+
+
+@contextmanager
+def hold_server_scope(server, *, exclusive=False):
+    """Serialize global writers against guarded and ordinary bench operations."""
+    path = Path(server.directory) / ".guarded-bench-writes.lock"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ReceiptRefused("A competing server operation holds the write lock") from error
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def hold_server_writes(server):
+    with hold_server_scope(server, exclusive=True):
+        # Read the configured root under the stable lock. A different process may
+        # have resolved its Server instance before a shared filesystem was switched.
+        root = Path(server.config["benches_directory"])
+        if root.resolve() != Path(server.benches_directory).resolve():
+            raise ReceiptRefused("The server bench directory changed before this operation")
+        with hold_competing_benches(
+            directory
+            for directory in root.iterdir()
+            if (directory / ".inplace-receipts-v2").exists()
+            or (directory / ".inplace-receipts-v2").is_symlink()
+        ):
+            yield
+
+
+@contextmanager
+def hold_bench_write(bench):
+    with hold_server_scope(bench.server):
+        verify_bench_root(bench)
+        with hold_competing_benches([bench.directory]):
+            yield
+
+
+def verify_bench_root(bench):
+    if Path(bench.directory).parent.resolve() != Path(bench.server.config["benches_directory"]).resolve():
+        raise ReceiptRefused("The server bench directory changed before this operation")
+    if not Path(bench.directory).is_dir():
+        raise ReceiptRefused("The bench directory is unavailable")
 
 
 @contextmanager

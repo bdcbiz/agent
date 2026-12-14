@@ -25,7 +25,13 @@ import requests
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
-from agent.inplace_receipt import ReceiptRefused, ReceiptStore, site_digests
+from agent.inplace_receipt import (
+    ReceiptRefused,
+    ReceiptStore,
+    hold_server_scope,
+    site_digests,
+    verify_bench_root,
+)
 from agent.inplace_recovery import baseline_path
 from agent.inplace_recovery import start as start_recovery_baseline
 from agent.inplace_recovery import validate as validate_recovery_baseline
@@ -219,7 +225,7 @@ class Bench(Base):
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
 
-    @job("Create User", priority="high")
+    @job("Create User", priority="high", write_scope="bench")
     def create_user(
         self,
         site: str,
@@ -231,12 +237,12 @@ class Bench(Base):
         _site = Site(site, self)
         _site.create_user(email, first_name, last_name, password)
 
-    @job("Complete Setup Wizard")
+    @job("Complete Setup Wizard", write_scope="bench")
     def complete_setup_wizard(self, site: str, data: dict):
         _site = Site(site, self)
         return _site.complete_setup_wizard(data)
 
-    @job("Rename Site", priority="high")
+    @job("Rename Site", priority="high", write_scope="bench")
     def rename_site_job(
         self,
         site: str,
@@ -380,7 +386,7 @@ class Bench(Base):
 
         return status
 
-    @job("New Site", priority="high")
+    @job("New Site", priority="high", write_scope="bench")
     def new_site(
         self,
         name,
@@ -405,7 +411,7 @@ class Bench(Base):
         self.setup_nginx()
         self.server.reload_nginx()
 
-    @job("New Site from Backup", priority="high")
+    @job("New Site from Backup", priority="high", write_scope="bench")
     def new_site_from_backup(
         self,
         name,
@@ -480,7 +486,7 @@ class Bench(Base):
     def delete_downloaded_files(self, backup_files_directory):
         shutil.rmtree(backup_files_directory)
 
-    @job("Archive Site")
+    @job("Archive Site", write_scope="bench")
     def archive_site(
         self,
         name,
@@ -603,7 +609,7 @@ class Bench(Base):
             else:
                 raise
 
-    @job("Bench Restart")
+    @job("Bench Restart", write_scope="bench")
     def restart_job(self, web_only=False):
         return self.restart(web_only=web_only)
 
@@ -611,7 +617,7 @@ class Bench(Base):
     def restart(self, web_only=False):
         return self.docker_execute(f"bench restart {'--web' if web_only else ''}")
 
-    @job("Rebuild Bench Assets")
+    @job("Rebuild Bench Assets", write_scope="bench")
     def rebuild_job(self):
         return self.rebuild()
 
@@ -705,7 +711,7 @@ class Bench(Base):
 
         return requires_deploy
 
-    @job("Update Bench Configuration", priority="high")
+    @job("Update Bench Configuration", priority="high", write_scope="bench")
     def update_config_job(self, common_site_config, bench_config):
         old_config = self.bench_config
         requires_update = self.update_config(common_site_config, bench_config)
@@ -769,7 +775,7 @@ class Bench(Base):
         docker_compose = os.path.join(self.directory, "docker-compose.yml")
         self.server._render_template("bench/docker-compose.yml.jinja2", config, docker_compose)
 
-    @job("Setup Code Server")
+    @job("Setup Code Server", write_scope="bench")
     def setup_code_server(self, name, password):
         self.create_code_server_config(name)
         self._start_code_server(password, setup=True)
@@ -800,15 +806,15 @@ class Bench(Base):
     def _stop_code_server(self):
         self.docker_execute("supervisorctl stop code-server:")
 
-    @job("Start Code Server")
+    @job("Start Code Server", write_scope="bench")
     def start_code_server(self, password):
         self._start_code_server(password)
 
-    @job("Stop Code Server")
+    @job("Stop Code Server", write_scope="bench")
     def stop_code_server(self):
         self._stop_code_server()
 
-    @job("Archive Code Server")
+    @job("Archive Code Server", write_scope="bench")
     def archive_code_server(self):
         if os.path.exists(self.directory):
             self.remove_code_server()
@@ -911,7 +917,7 @@ class Bench(Base):
     def _start(self):
         return self.execute(f"docker start {self.name}")
 
-    @job("Force Update Bench Limits")
+    @job("Force Update Bench Limits", write_scope="bench")
     def force_update_limits(self, memory_high, memory_max, memory_swap, vcpu):
         self._stop()
         self._update_runtime_limits(memory_high, memory_max, memory_swap, vcpu)
@@ -1036,7 +1042,7 @@ class Bench(Base):
             os.rename(self.bench_config_file + ".bak", self.bench_config_file)
             raise e
 
-    @job("Patch App")
+    @job("Patch App", write_scope="bench")
     def patch_app(
         self,
         app: str,
@@ -1085,7 +1091,7 @@ class Bench(Base):
         app_path = os.path.join("apps", app)
         self.docker_execute(command, subdir=app_path)
 
-    @job("Call Bench Supervisorctl")
+    @job("Call Bench Supervisorctl", write_scope="bench")
     def call_supervisorctl(self, command: str, programs: list[str]):
         self.run_supervisorctl_command(command, programs)
 
@@ -1096,7 +1102,7 @@ class Bench(Base):
             target = " ".join(programs)
         self.docker_execute(f"supervisorctl {command} {target}")
 
-    @job("Update Bench In Place")
+    @job("Update Bench In Place", write_scope="bench")
     def update_inplace(self, sites, image, apps, update_id=None):
         raise ReceiptRefused("Legacy in-place update is disabled")
 
@@ -1144,24 +1150,37 @@ class Bench(Base):
             "maintenance": self._guarded_maintenance(request["sites"]),
         }
 
-    def _verify_guarded_mounts(self, mounts, mount_rows, container_id):
-        actual = {row["Destination"]: row for row in mount_rows}
+    def _guarded_mount_sources(self, mounts):
         base = "/home/frappe/frappe-bench"
-        standard = {os.path.join(base, key) for key in ("sites", "logs", "config")}
-        configured = set()
+        expected = {
+            os.path.join(base, "sites"): self.sites_directory,
+            os.path.join(base, "logs"): self.logs_directory,
+            os.path.join(base, "config"): self.config_directory,
+        }
         for mount in mounts:
             source = mount["source"]
             destination = mount["destination"]
             if not mount["is_absolute_path"]:
                 source = os.path.join(self.server.benches_directory, source)
                 destination = os.path.join(base, destination)
-            configured.add(destination)
-            mounted = actual.get(destination)
+            if destination in expected:
+                raise ReceiptRefused("The guarded mount request contains an existing destination")
+            expected[destination] = source
+        return expected
+
+    def _verify_guarded_mounts(self, mounts, mount_rows, container_id):
+        actual = {row["Destination"]: row for row in mount_rows}
+        if len(actual) != len(mount_rows):
+            raise ReceiptRefused("The container mount inventory contains duplicate destinations")
+        expected = self._guarded_mount_sources(mounts)
+        if set(actual) != set(expected):
+            raise ReceiptRefused("Bench mount inventory differs from the guarded request")
+        for destination, source in expected.items():
+            mounted = actual[destination]
             if (
-                not mounted
-                or mounted["Type"] != "bind"
-                or mounted["Source"] != source
-                or not mounted["RW"]
+                mounted["Type"] != "bind"
+                or mounted["Source"] != os.path.abspath(source)
+                or mounted["RW"] is not True
                 or not os.path.exists(source)
             ):
                 raise ReceiptRefused("A documented bench mount does not match the running container")
@@ -1183,8 +1202,6 @@ class Bench(Base):
             )
             if readable.returncode:
                 raise ReceiptRefused("A documented bench mount is unreadable to the application user")
-        if configured & standard or set(actual) != standard | configured:
-            raise ReceiptRefused("Bench mount inventory differs from the guarded request")
 
     def _guarded_maintenance(self, names):
         sites = self.sites
@@ -1227,11 +1244,12 @@ class Bench(Base):
         entered = False
 
         def preflight():
+            verify_bench_root(self)
             runtime, changed = self._guarded_preflight(request, apps)
             return {**runtime, "changed_apps": [app["app"] for app in changed]}
 
         try:
-            with ledger.update(request, preflight) as receipt:
+            with hold_server_scope(self.server), ledger.update(request, preflight) as receipt:
                 entered = True
                 changed = set(receipt["runtime"]["changed_apps"])
                 self._perform_guarded_update(
@@ -1276,7 +1294,9 @@ class Bench(Base):
                     self.sites[name]._disable_maintenance_mode()
 
         try:
-            return ReceiptStore(self.directory).finalize(request, verify_runtime, restore)
+            with hold_server_scope(self.server):
+                verify_bench_root(self)
+                return ReceiptStore(self.directory).finalize(request, verify_runtime, restore)
         finally:
             self.__dict__.pop("_guarded_container_id", None)
 
@@ -1458,19 +1478,21 @@ class Bench(Base):
         )
         return res
 
-    @job("Recover Update In Place")
+    @job("Recover Update In Place", write_scope="bench")
     def recover_update_inplace(self, site_names, image, update_id=None):
         raise ReceiptRefused("Legacy in-place recovery is disabled")
 
     @job("Guarded Recovery Evidence")
     def guarded_recovery_handoff(self, request):
         ledger = ReceiptStore(self.directory)
-        return ledger.handoff(
-            request,
-            lambda names: self.validate_inplace_baselines(
-                [self.sites[name] for name in names], request["update_id"]
-            ),
-        )
+        with hold_server_scope(self.server):
+            verify_bench_root(self)
+            return ledger.handoff(
+                request,
+                lambda names: self.validate_inplace_baselines(
+                    [self.sites[name] for name in names], request["update_id"]
+                ),
+            )
 
     @step("Validate In Place Recovery Baseline")
     def validate_inplace_baselines(self, sites: list[Site], update_id: str):

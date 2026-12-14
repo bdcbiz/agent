@@ -81,6 +81,33 @@ def _entry_identity(archive, member, path, app_root):
     return member.type.hex(), member.mode, member.uid, member.gid, content, attributes
 
 
+def _without_derived_bytecode(entries):
+    file_types = {kind.hex() for kind in tarfile.REGULAR_TYPES}
+    link_types = {tarfile.SYMTYPE.hex(), tarfile.LNKTYPE.hex()}
+    # A tracked link can make a cache entry part of the effective app tree.
+    link_targets = {
+        PurePosixPath(target).name for kind, _, _, _, target, _ in entries.values() if kind in link_types
+    }
+    entries = {
+        entry: identity
+        for entry, identity in entries.items()
+        if not (
+            entry.suffix in {".pyc", ".pyo"} and identity[0] in file_types and entry.name not in link_targets
+        )
+    }
+    cache_directories = {
+        entry
+        for entry, identity in entries.items()
+        if entry.name == "__pycache__"
+        and identity[0] == tarfile.DIRTYPE.hex()
+        and entry.name not in link_targets
+    }
+    # Keep cache directories containing any entry that still needs verification.
+    occupied = {parent for entry in entries.keys() - cache_directories for parent in entry.parents}
+    empty_caches = cache_directories - occupied
+    return {entry: identity for entry, identity in entries.items() if entry not in empty_caches}
+
+
 def _app_tree(container, path):
     entries = {}
     with tempfile.TemporaryFile() as output:
@@ -103,7 +130,7 @@ def _app_tree(container, path):
         raise ReceiptRefused("The app tree is not a directory")
     if any(entry != root and root not in entry.parents for entry in entries):
         raise ReceiptRefused("Unexpected path outside the committed app tree")
-    return {str(entry): identity for entry, identity in entries.items()}
+    return {str(entry): identity for entry, identity in _without_derived_bytecode(entries).items()}
 
 
 def verify_app_content(bench_path, container_id, mounts, image_id):

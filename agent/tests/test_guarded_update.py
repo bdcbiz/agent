@@ -291,7 +291,7 @@ class GuardedConfigEndpointTests(unittest.TestCase):
         from agent.web import application
 
         server = Mock()
-        with patch.object(application, "debug", True), patch("agent.web.Server", return_value=server):
+        with patch.dict(application.config, {"DEBUG": True}), patch("agent.web.Server", return_value=server):
             client = application.test_client()
             response = client.post("/server/update-config", json={"benches_directory": "/new/root"})
             self.assertEqual(response.status_code, 409)

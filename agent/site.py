@@ -768,6 +768,13 @@ class Site(Base):
             raise RuntimeError("In-place recovery database command failed")
         return result.stdout
 
+    def inplace_database_target(self):
+        identity = self._inplace_db(
+            db_client_cli(),
+            ["-NB", "--execute", "SELECT DATABASE(), @@hostname, @@port, @@server_id", "--", self.database],
+        )
+        return [self.host, int(self.db_port), self.database], identity.decode().rstrip("\n").split("\t")
+
     def _inplace_inventory(self):
         rows = self._inplace_db(
             db_client_cli(), ["-NB", "--execute", "SHOW FULL TABLES", "--", self.database]

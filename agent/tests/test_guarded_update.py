@@ -275,15 +275,64 @@ class GuardedStandardMountTests(unittest.TestCase):
                 (root / name).mkdir()
                 (root / name / "site_config.json").write_text(content)
 
+            (root / "frappe.py").write_text(
+                """
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+class Config(dict):
+    __getattr__ = dict.__getitem__
+
+def init(name, sites_path):
+    global conf
+    conf = Config(json.loads(Path("common_site_config.json").read_bytes()))
+    conf.update(json.loads(Path(name, "site_config.json").read_bytes()))
+    if os.environ.get("FIXTURE_DB_HOST"):
+        conf["db_host"] = os.environ["FIXTURE_DB_HOST"]
+
+def destroy():
+    pass
+
+def connect():
+    pass
+
+db = SimpleNamespace(sql=lambda query: [("fixture", "fixture-db", 3306, 1)])
+"""
+            )
+            environment = {}
+
             def run_in_fixture(command, **options):
-                self.assertEqual(command[:5], ["docker", "exec", "--user", "frappe", "--workdir"])
-                return python_run([sys.executable, *command[8:]], cwd=root, **options)
+                self.assertEqual(command[:6], ["docker", "exec", "-i", "--user", "frappe", "--workdir"])
+                return python_run([sys.executable, *command[9:]], cwd=root, env=environment, **options)
 
             with patch("agent.bench.subprocess.run", side_effect=run_in_fixture):
                 self.assertEqual(
                     Bench._guarded_maintenance(bench, ["a.test", "b.test"], "fixture"),
                     {"a.test": False, "b.test": True},
                 )
+                sites = [Mock(name=name) for name in bench.sites]
+                for name, site in zip(bench.sites, sites):
+                    site.name = name
+                    site.inplace_database_target.return_value = (
+                        ["fixture-db", 3306, "fixture"],
+                        ["fixture", "fixture-db", "3306", "1"],
+                    )
+                (root / "common_site_config.json").write_text(
+                    '{"maintenance_mode": 1, "db_host": "fixture-db", "db_name": "fixture"}'
+                )
+                self.assertEqual(
+                    Bench._guarded_maintenance(bench, list(bench.sites), "fixture", sites),
+                    {"a.test": False, "b.test": True},
+                )
+                environment["FIXTURE_DB_HOST"] = "different-db"
+                with self.assertRaisesRegex(ReceiptRefused, "backup target"):
+                    Bench._guarded_maintenance(bench, list(bench.sites), "fixture", sites)
+                environment.clear()
+                sites[0].inplace_database_target.return_value[1][-1] = "2"
+                with self.assertRaisesRegex(ReceiptRefused, "backup target"):
+                    Bench._guarded_maintenance(bench, list(bench.sites), "fixture", sites)
 
 
 class GuardedConfigEndpointTests(unittest.TestCase):

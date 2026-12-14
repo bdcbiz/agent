@@ -1221,35 +1221,58 @@ class Bench(Base):
             if readable.returncode:
                 raise ReceiptRefused("A documented bench mount is unreadable to the application user")
 
-    def _guarded_maintenance(self, names, container_id):
+    def _guarded_maintenance(self, names, container_id, backup_sites=None):
         if set(names) != set(self.sites):
             raise ReceiptRefused("Guarded maintenance verification needs every site on the bench")
-        # Match Frappe's common-then-site configuration precedence in the running
-        # container. Return only booleans, never configuration values or errors.
+        targets = {}
+        if backup_sites is not None:
+            try:
+                targets = {site.name: site.inplace_database_target() for site in backup_sites}
+            except (RuntimeError, ValueError, OSError) as error:
+                raise ReceiptRefused("Cannot verify the guarded backup database target") from error
+        # Use the image's Frappe configuration loader, including extra_config and
+        # the environment of docker exec (also used by bench migrate).
         script = """
 import json
 import sys
 from pathlib import Path
 
-def config(path):
+import frappe
+
+def check_file(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError("Expected a regular site config")
-    return json.loads(path.read_bytes())
 
-common = config(Path("common_site_config.json"))
+check_file(Path("common_site_config.json"))
+targets = json.load(sys.stdin)
 states = {}
 for name in sys.argv[1:]:
     site = Path(name)
     if site.is_absolute() or site.name != name or name in (".", "..") or site.is_symlink():
         raise ValueError("Expected an ordinary site directory")
-    effective = {**common, **config(site / "site_config.json")}
-    states[name] = bool(effective.get("maintenance_mode"))
+    check_file(site / "site_config.json")
+    try:
+        frappe.init(name, sites_path=".")
+        conf = frappe.conf
+        states[name] = bool(conf.get("maintenance_mode"))
+        if name in targets:
+            endpoint, identity = targets[name]
+            effective = [conf.get("db_host") or "localhost", int(conf.get("db_port") or 3306), conf.db_name]
+            if conf.get("db_type", "mariadb") != "mariadb" or conf.get("db_socket") or effective != endpoint:
+                raise ValueError("Different configured database target")
+            frappe.connect()
+            actual = frappe.db.sql("SELECT DATABASE(), @@hostname, @@port, @@server_id")[0]
+            if [str(value) for value in actual] != identity:
+                raise ValueError("Different database server")
+    finally:
+        frappe.destroy()
 print(json.dumps(states))
 """
         observed = subprocess.run(
             [
                 "docker",
                 "exec",
+                "-i",
                 "--user",
                 "frappe",
                 "--workdir",
@@ -1260,6 +1283,7 @@ print(json.dumps(states))
                 script,
                 *names,
             ],
+            input=json.dumps(targets),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -1273,7 +1297,9 @@ print(json.dumps(states))
             or states.keys() != set(names)
             or any(type(value) is not bool for value in states.values())
         ):
-            raise ReceiptRefused("Could not verify maintenance in the running container")
+            raise ReceiptRefused(
+                "Could not verify effective maintenance or the backup target in the container"
+            )
         return states
 
     def _guarded_preflight(self, request, apps):
@@ -1296,6 +1322,7 @@ print(json.dumps(states))
                 raise ReceiptRefused("Guarded update would overwrite local app changes")
             changed.append(app)
         if changed:
+            self._guarded_maintenance(request["sites"], runtime["container_id"], self.sites.values())
             estimated_db_bytes = sum(site.inplace_snapshot_estimate() for site in self.sites.values())
         if shutil.disk_usage(self.sites_directory).free < 2 * estimated_db_bytes:
             raise ReceiptRefused("Insufficient space for a guarded baseline")
@@ -1335,7 +1362,7 @@ print(json.dumps(states))
         finally:
             self.__dict__.pop("_guarded_container_id", None)
 
-    def guarded_site_state(self, names):
+    def guarded_site_state(self, names, verify_database=False):
         inspected = subprocess.run(
             [
                 "docker",
@@ -1362,7 +1389,8 @@ print(json.dumps(states))
         self._verify_guarded_binds(
             {destination: self.sites_directory}, {destination: site_rows[0]}, json.loads(container_id)
         )
-        return self._guarded_maintenance(names, json.loads(container_id))
+        backup_sites = self.sites.values() if verify_database else None
+        return self._guarded_maintenance(names, json.loads(container_id), backup_sites)
 
     def finalize_guarded_update(self, request):
         def verify_runtime(record):
@@ -1407,6 +1435,8 @@ print(json.dumps(states))
                 site._enable_maintenance_mode()
             return
 
+        container_id = receipt["runtime"]["container_id"]
+        self._guarded_maintenance(request["sites"], container_id, sites)
         ledger.seal(receipt, self.prepare_inplace_baseline(sites, request["update_id"]))
         diff_dict = self.pull_app_changes(apps)["diff"]
         should_run = get_should_run_update_phase(diff_dict)
@@ -1415,6 +1445,8 @@ print(json.dumps(states))
         if node or python:
             self.setup_requirements(node, python)
         if should_run["migrate_sites"]:
+            if not all(self._guarded_maintenance(request["sites"], container_id, sites).values()):
+                raise ReceiptRefused("Guarded migration requires effective maintenance for every site")
             self.migrate_sites(request["sites"])
         if should_run["rebuild_frontend"]:
             self.rebuild(apps=[app["app"] for app in apps], is_inplace=True)

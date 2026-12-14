@@ -1,13 +1,304 @@
+import io
 import json
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
+
+from peewee import SqliteDatabase
 
 from agent.bench import Bench
-from agent.inplace_receipt import ReceiptRefused
+from agent.inplace_receipt import ReceiptRefused, ReceiptStore
+from agent.job import JobModel, StepModel
+
+
+class LegacyCommitBaselineTests(unittest.TestCase):
+    container = "9d92d39c85181e19eb3287c2bbb3c3d7f5108a6d73bae9e89157075fb608c603"
+    reference_container = "a" * 64
+    startup = "sha256:c2c39fb20925d8dce79c0130cd9c9897756158972f41d0cebbae1ddff89e05b6"
+    committed = "sha256:7837e85bc88c7ec552db71d9f264b2aa85f819d78c0bd47895a574213238116b"
+    previous = "registry.example.invalid/fixture/bench:synthetic-inplace-51"
+    started_at = "2026-11-30T13:19:57.993105557Z"
+    created = "2026-12-14T15:24:19.101234567Z"
+    sites = tuple(f"site-{index}.example.invalid" for index in range(6))
+
+    def setUp(self):
+        database = SqliteDatabase(":memory:")
+        binding = database.bind_ctx([JobModel, StepModel])
+        binding.__enter__()
+        self.addCleanup(binding.__exit__, None, None, None)
+        self.addCleanup(database.close)
+        database.create_tables([JobModel, StepModel])
+        self.job = JobModel.create(
+            id=8064, name="Update Bench In Place", status="Success", agent_job_id="legacy-fixture"
+        )
+        self.bench = Bench.__new__(Bench)
+        self.bench.name = "bench-legacy-fixture"
+        self.bench.directory = "/fixtures/benches/bench-legacy-fixture"
+        self.data = {
+            "directory": self.bench.directory,
+            "command": f"docker commit {self.container[:12]} {self.previous}",
+            "output": self.committed,
+            "returncode": 0,
+        }
+        self.step = self.add_commit(self.data)
+        self.identity = {
+            "container_id": self.container,
+            "startup_image_id": self.startup,
+            "committed_image_id": self.committed,
+        }
+        self.payload = {
+            "version": 3,
+            "update_id": "b" * 32,
+            "issued_at": 0,
+            "sites": list(self.sites),
+            "previous_image": self.previous,
+            "image": self.previous[:-2] + "52",
+            "mounts": [],
+        }
+        self.config = {"single_container": True, "docker_image": self.previous}
+        self.live = [self.container, self.startup, True, self.started_at, []]
+        self.commit_metadata = [self.startup, ["base", "commit"], self.created]
+        self.base_layers = ["base"]
+        self.tag_id = self.committed
+        self.next_tag_id = None
+        self.recorded_container_id = self.container
+        self.live_content = self.committed_content = b"previous app content"
+        self.app_symlink = "/home/frappe/frappe-bench/apps/revision.py"
+        self.next_live = None
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch("agent.inplace_receipt.time.time", return_value=0))
+        stack.enter_context(
+            patch.object(Bench, "bench_config", new_callable=PropertyMock, return_value=self.config)
+        )
+        stack.enter_context(
+            patch.object(Bench, "sites", new_callable=PropertyMock, return_value=dict.fromkeys(self.sites))
+        )
+        stack.enter_context(patch.object(self.bench, "_verify_guarded_mounts"))
+        stack.enter_context(
+            patch.object(self.bench, "_guarded_maintenance", return_value=dict.fromkeys(self.sites, False))
+        )
+        self.legacy = stack.enter_context(
+            patch.object(self.bench, "_verified_legacy_commit", wraps=self.bench._verified_legacy_commit)
+        )
+        self.docker = stack.enter_context(patch("agent.bench.subprocess.run", side_effect=self.run_docker))
+
+    def add_commit(self, data):
+        return StepModel.create(
+            name="Commit Container Changes",
+            job=self.job,
+            status="Success",
+            data=json.dumps(data),
+            start="2026-12-14 15:24:18",
+        )
+
+    def inspect_container(self, args):
+        ref = args[-1]
+        if ref == self.bench.name:
+            result = self.live
+            if self.next_live is not None:
+                self.live, self.next_live = self.next_live, None
+            return result
+        if ref == self.reference_container:
+            return []
+        if args[-2] == "{{json .HostConfig.Tmpfs}}":
+            return {}
+        self.assertEqual(ref, self.container[:12])
+        return self.recorded_container_id
+
+    def inspect_image(self, ref):
+        if ref == self.previous:
+            result = self.tag_id
+            if self.next_tag_id is not None:
+                self.tag_id, self.next_tag_id = self.next_tag_id, None
+            return result
+        return {self.committed: self.commit_metadata, self.startup: self.base_layers}[ref]
+
+    def run_docker(self, args, **kwargs):
+        docker = tuple(args[1:3])
+        if docker == ("container", "inspect"):
+            result = self.inspect_container(args)
+        elif docker == ("image", "inspect"):
+            result = self.inspect_image(args[-1])
+        elif args[1] == "create":
+            self.assertIn(args[-1], (self.startup, self.committed))
+            return Mock(stdout=self.reference_container + "\n")
+        elif args[1] == "cp":
+            container, path = args[2].split(":", 1)
+            self.assertTrue(path.endswith("/apps"))
+            content = {
+                self.container: self.live_content,
+                self.reference_container: self.committed_content,
+            }[container]
+            with tarfile.open(fileobj=kwargs["stdout"], mode="w") as archive:
+                root = tarfile.TarInfo("apps")
+                root.type = tarfile.DIRTYPE
+                archive.addfile(root)
+                member = tarfile.TarInfo("apps/revision.py")
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+                symlink = tarfile.TarInfo("apps/internal-link")
+                symlink.type = tarfile.SYMTYPE
+                symlink.linkname = self.app_symlink
+                archive.addfile(symlink)
+            return Mock()
+        elif args[1] in ("exec", "rm"):
+            return Mock()
+        else:
+            self.fail(f"Unexpected Docker command: {args}")
+        return Mock(stdout=json.dumps(result))
+
+    def test_incident_shape_records_legacy_baseline_in_new_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = ReceiptStore(directory)
+            with ledger.update(self.payload, lambda: self.bench._guarded_runtime(self.payload)) as receipt:
+                runtime = receipt["runtime"]
+                self.assertEqual(
+                    runtime["legacy_commit"],
+                    {**self.identity, "agent_job_id": 8064, "commit_step_id": self.step.id},
+                )
+                self.assertEqual(runtime["started_at"], self.started_at)
+                self.assertRegex(runtime["app_tree_sha256"], r"^[a-f0-9]{64}$")
+                self.assertEqual(runtime["maintenance"], dict.fromkeys(self.sites, False))
+
+    def test_selects_exact_record_regardless_of_insert_order(self):
+        self.add_commit({**self.data, "directory": self.bench.directory + "-other"})
+        self.add_commit(
+            {**self.data, "command": f"docker commit {self.container[:12]} {self.payload['image']}"}
+        )
+        self.add_commit({**self.data, "output": self.startup})
+        runtime = self.bench._guarded_runtime(self.payload)
+        self.assertEqual(runtime["legacy_commit"]["commit_step_id"], self.step.id)
+
+    def test_refuses_missing_or_ambiguous_exact_record(self):
+        self.add_commit(self.data)
+        with self.assertRaises(ReceiptRefused):
+            self.bench._guarded_runtime(self.payload)
+        StepModel.delete().execute()
+        self.add_commit({**self.data, "output": self.startup})
+        with self.assertRaises(ReceiptRefused):
+            self.bench._guarded_runtime(self.payload)
+
+    def test_refuses_when_recorded_docker_operand_does_not_resolve_to_full_identity(self):
+        self.recorded_container_id = "a" * 64
+        with self.assertRaises(ReceiptRefused):
+            self.bench._guarded_runtime(self.payload)
+
+    def test_refuses_changed_parent_layers_or_tag(self):
+        for attribute, value in (
+            ("commit_metadata", ["another-parent", ["base", "commit"], self.created]),
+            ("base_layers", ["another-base"]),
+            ("next_tag_id", self.startup),
+        ):
+            with self.subTest(attribute=attribute), patch.object(self, attribute, value), self.assertRaises(
+                ReceiptRefused
+            ):
+                self.bench._guarded_runtime(self.payload)
+
+    def test_refuses_same_container_restarted_after_commit(self):
+        self.live[3] = "2026-12-14T15:25:00.000000000Z"
+        with self.assertRaisesRegex(ReceiptRefused, "current container start"):
+            self.bench._guarded_runtime(self.payload)
+
+    def test_accepts_mount_order_change_during_verification(self):
+        sites = {"Destination": "/sites", "Source": "/host/sites", "Type": "bind", "Mode": "rw", "RW": True}
+        logs = {"Destination": "/logs", "Source": "/host/logs", "Type": "bind", "Mode": "rw", "RW": True}
+        self.live[4] = [sites, logs]
+        self.next_live = [*self.live[:4], [logs, sites]]
+        runtime = self.bench._guarded_runtime(self.payload)
+        self.assertEqual(runtime["mounts"], [logs, sites])
+
+    def test_refuses_real_mount_change_during_verification(self):
+        sites = {"Destination": "/sites", "Source": "/host/sites", "Type": "bind", "Mode": "rw", "RW": True}
+        self.live[4] = [sites]
+        self.next_live = [*self.live[:4], [{**sites, "Mode": "ro", "RW": False}]]
+        with self.assertRaisesRegex(ReceiptRefused, "changed during verification"):
+            self.bench._guarded_runtime(self.payload)
+
+    def test_refuses_restart_during_verification(self):
+        self.next_live = [*self.live]
+        self.next_live[3] = "2026-12-14T15:25:00.000000000Z"
+        with self.assertRaisesRegex(ReceiptRefused, "changed during verification"):
+            self.bench._guarded_runtime(self.payload)
+
+    def test_refuses_changed_apps_including_failed_update_before_commit(self):
+        failed_job = JobModel.create(name="Update Bench In Place", status="Failure")
+        for edit in (b"manual file edit", b"failed checkout left a new revision"):
+            with self.subTest(edit=edit), tempfile.TemporaryDirectory() as directory:
+                self.live_content = edit
+                ledger = ReceiptStore(directory)
+                with self.assertRaisesRegex(ReceiptRefused, "Running app files differ"), ledger.update(
+                    self.payload, lambda: self.bench._guarded_runtime(self.payload)
+                ):
+                    self.fail("Mutation was unlocked without a verified app tree")
+                self.assertFalse(any(Path(directory).rglob(self.payload["update_id"] + ".json")))
+        self.assertFalse(StepModel.select().where(StepModel.job == failed_job).exists())
+
+    def test_refuses_symlinks_to_unverified_app_content(self):
+        for link in ("../sites/link", "/home/frappe/frappe-bench/sites/link"):
+            self.app_symlink = link
+            with self.subTest(link=link), self.assertRaisesRegex(ReceiptRefused, "symlink may escape"):
+                self.bench._guarded_runtime(self.payload)
+
+    def test_startup_digest_still_requires_matching_app_files(self):
+        self.tag_id = self.startup
+        self.bench._guarded_runtime(self.payload)
+        self.live_content = b"failed update from the original image"
+        with self.assertRaisesRegex(ReceiptRefused, "Running app files differ"):
+            self.bench._guarded_runtime(self.payload)
+        self.legacy.assert_not_called()
+
+    def test_matching_recent_receipt_proves_content_without_legacy_lookup(self):
+        for identity in (self.identity, {**self.identity, "started_at": self.started_at}):
+            with self.subTest(identity=identity):
+                self.config["guarded_inplace_commit"] = identity
+                runtime = self.bench._guarded_runtime(self.payload)
+                self.assertNotIn("legacy_commit", runtime)
+                self.assertRegex(runtime["app_tree_sha256"], r"^[a-f0-9]{64}$")
+        self.legacy.assert_not_called()
+
+    def test_release_rechecks_start_without_repeating_app_tree_comparison(self):
+        self.config["guarded_inplace_commit"] = self.identity
+        site_objects = {name: Mock() for name in self.sites}
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            Bench, "sites", new_callable=PropertyMock, return_value=site_objects
+        ):
+            self.bench.directory = directory
+            self.bench.server = Mock(
+                directory=directory, config={"benches_directory": str(Path(directory).parent)}
+            )
+            ledger = ReceiptStore(directory)
+            with ledger.update(self.payload, lambda: self.bench._guarded_runtime(self.payload)) as receipt:
+                self.assertIn("app_tree_sha256", receipt["runtime"])
+
+            with patch("agent.bench.verify_app_content") as proof:
+                self.live[3] = "2026-12-01T13:19:57.993105557Z"
+                with self.assertRaisesRegex(ReceiptRefused, "container changed before verification"):
+                    self.bench.finalize_guarded_update(self.payload)
+                for site in site_objects.values():
+                    site._disable_maintenance_mode.assert_not_called()
+                self.live[3] = self.started_at
+                result = self.bench.finalize_guarded_update(self.payload)
+                self.assertEqual(result["outcome"], "released")
+                for site in site_objects.values():
+                    site._disable_maintenance_mode.assert_called_once_with()
+                proof.assert_not_called()
+
+    def test_conflicting_recent_receipt_does_not_fall_back_to_legacy(self):
+        for conflict in (
+            {**self.identity, "committed_image_id": self.startup},
+            {**self.identity, "started_at": self.created},
+        ):
+            with self.subTest(conflict=conflict):
+                self.config["guarded_inplace_commit"] = conflict
+                with self.assertRaisesRegex(ReceiptRefused, "does not match the running image"):
+                    self.bench._guarded_runtime(self.payload)
+        self.legacy.assert_not_called()
 
 
 class GuardedCheckoutTests(unittest.TestCase):

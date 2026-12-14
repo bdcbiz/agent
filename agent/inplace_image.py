@@ -1,5 +1,6 @@
 """Verify an in-place app tree against a local, immutable Docker image."""
 
+import base64
 import hashlib
 import json
 import re
@@ -7,10 +8,15 @@ import subprocess
 import tarfile
 import tempfile
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
-from pathlib import PurePosixPath
+from decimal import Decimal, InvalidOperation
+from pathlib import Path, PurePosixPath
+from posixpath import normpath
 
 from agent.inplace_receipt import ReceiptRefused, sha256_stream
+
+MAX_BYTECODE_PROOF_BYTES = 8 * 1024 * 1024
 
 
 def docker_inspect(args):
@@ -81,35 +87,114 @@ def _entry_identity(archive, member, path, app_root):
     return member.type.hex(), member.mode, member.uid, member.gid, content, attributes
 
 
-def _without_derived_bytecode(entries):
-    file_types = {kind.hex() for kind in tarfile.REGULAR_TYPES}
-    link_types = {tarfile.SYMTYPE.hex(), tarfile.LNKTYPE.hex()}
-    # A tracked link can make a cache entry part of the effective app tree.
-    link_targets = {
-        PurePosixPath(target).name for kind, _, _, _, target, _ in entries.values() if kind in link_types
-    }
-    entries = {
-        entry: identity
-        for entry, identity in entries.items()
-        if not (
-            entry.suffix in {".pyc", ".pyo"} and identity[0] in file_types and entry.name not in link_targets
+def _link_targets(members, root):
+    targets = set()
+    for entry, member in members.items():
+        if member.islnk():
+            targets.add(PurePosixPath(member.linkname))
+        elif member.issym():
+            target = PurePosixPath(member.linkname)
+            if target.is_absolute():
+                targets.add(target.relative_to(root.parent))
+            else:
+                targets.add(PurePosixPath(normpath(entry.parent / target)))
+    return targets
+
+
+class _AppTree:
+    def __init__(self, archive, members, entries, root):
+        self.archive = archive
+        self.members = members
+        self.entries = entries
+        self.link_targets = _link_targets(members, root)
+
+    def plain_file(self, path):
+        member = self.members.get(path)
+        if member is None or not member.isfile():
+            return False
+        # A linked file or directory could make the cache loadable under
+        # another name, including by a sourceless loader.
+        return (
+            all(
+                parent in self.members and self.members[parent].isdir() and parent not in self.link_targets
+                for parent in path.parents
+                if parent != PurePosixPath(".")
+            )
+            and path not in self.link_targets
         )
-    }
-    cache_directories = {
-        entry
-        for entry, identity in entries.items()
-        if entry.name == "__pycache__"
-        and identity[0] == tarfile.DIRTYPE.hex()
-        and entry.name not in link_targets
-    }
-    # Keep cache directories containing any entry that still needs verification.
-    occupied = {parent for entry in entries.keys() - cache_directories for parent in entry.parents}
-    empty_caches = cache_directories - occupied
-    return {entry: identity for entry, identity in entries.items() if entry not in empty_caches}
+
+    def encode(self, path):
+        with self.archive.extractfile(self.members[path]) as stream:
+            return base64.b64encode(stream.read()).decode("ascii")
+
+    def mtime(self, path):
+        member = self.members[path]
+        # Preserve whole seconds without rounding PAX nanoseconds through a float.
+        return int(Decimal(member.pax_headers.get("mtime", str(member.mtime))))
 
 
+def _bytecode_proof_inputs(committed, running, root, differences):
+    batch = []
+    total = 0
+    for cache in sorted(differences):
+        if cache.parent.name != "__pycache__" or not re.fullmatch(r".+\.[^.]+\.pyc", cache.name):
+            return []
+        name = cache.name.rsplit(".", 2)[0]
+        source = cache.parent.parent / (name + ".py")
+        if any(not tree.plain_file(path) for tree in (committed, running) for path in (source, cache)):
+            return []
+        if committed.entries[source] != running.entries[source]:
+            return []
+        total += committed.members[source].size + committed.members[cache].size + running.members[cache].size
+        if total > MAX_BYTECODE_PROOF_BYTES:
+            return []
+        try:
+            sides = [[tree.mtime(source), tree.encode(cache)] for tree in (committed, running)]
+        except (InvalidOperation, ValueError, OverflowError):
+            return []
+        batch.append([str(root.parent / source), cache.name, running.encode(source), sides])
+    return batch
+
+
+def _proven_bytecode_differences(container, root, committed, running):
+    if committed.entries.keys() != running.entries.keys():
+        return set()
+    differences = {
+        entry for entry, identity in committed.entries.items() if running.entries[entry] != identity
+    }
+    batch = _bytecode_proof_inputs(committed, running, root, differences)
+    if not batch:
+        return set()
+    checker = Path(__file__).with_name("inplace_bytecode.py").read_text(encoding="utf-8")
+    result = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-i",
+            "--user",
+            "frappe",
+            container,
+            str(root.parent / "env/bin/python"),
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            checker,
+        ],
+        input=json.dumps(batch),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+        check=True,
+        text=True,
+    )
+    return differences if result.stdout.strip() == "true" else set()
+
+
+@contextmanager
 def _app_tree(container, path):
     entries = {}
+    members = {}
     with tempfile.TemporaryFile() as output:
         subprocess.run(
             ["docker", "cp", f"{container}:{path}", "-"],
@@ -119,18 +204,19 @@ def _app_tree(container, path):
             check=True,
         )
         output.seek(0)
-        with tarfile.open(fileobj=output, mode="r|") as archive:
+        with tarfile.open(fileobj=output, mode="r:") as archive:
+            root = PurePosixPath(path.name)
             for member in archive:
                 entry = PurePosixPath(member.name)
                 if entry.is_absolute() or ".." in entry.parts or entry in entries:
                     raise ReceiptRefused("Invalid path in the committed app tree")
+                if entry != root and root not in entry.parents:
+                    raise ReceiptRefused("Unexpected path outside the committed app tree")
+                members[entry] = member
                 entries[entry] = _entry_identity(archive, member, entry, path)
-    root = PurePosixPath(path.name)
-    if root not in entries or entries[root][0] != tarfile.DIRTYPE.hex():
-        raise ReceiptRefused("The app tree is not a directory")
-    if any(entry != root and root not in entry.parents for entry in entries):
-        raise ReceiptRefused("Unexpected path outside the committed app tree")
-    return {str(entry): identity for entry, identity in _without_derived_bytecode(entries).items()}
+            if root not in members or not members[root].isdir():
+                raise ReceiptRefused("The app tree is not a directory")
+            yield _AppTree(archive, members, entries, path)
 
 
 def verify_app_content(bench_path, container_id, mounts, image_id):
@@ -190,9 +276,18 @@ def verify_app_content(bench_path, container_id, mounts, image_id):
             _reject_app_mounts(
                 path, docker_inspect(["container", "inspect", "--format", "{{json .Mounts}}", created])
             )
-            committed = _app_tree(created, path)
-            if _app_tree(container_id, path) != committed:
-                raise ReceiptRefused("Running app files differ from the committed image")
+            with _app_tree(created, path) as committed, _app_tree(container_id, path) as running:
+                proven = _proven_bytecode_differences(container_id, path, committed, running)
+                expected = {
+                    str(entry): identity
+                    for entry, identity in committed.entries.items()
+                    if entry not in proven
+                }
+                observed = {
+                    str(entry): identity for entry, identity in running.entries.items() if entry not in proven
+                }
+                if observed != expected:
+                    raise ReceiptRefused("Running app files differ from the committed image")
         finally:
             subprocess.run(
                 ["docker", "rm", "-v", reference],
@@ -204,4 +299,4 @@ def verify_app_content(bench_path, container_id, mounts, image_id):
             )
     except (OSError, subprocess.SubprocessError, tarfile.TarError) as error:
         raise ReceiptRefused("Could not compare running app files with the committed image") from error
-    return hashlib.sha256(json.dumps(committed, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()

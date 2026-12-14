@@ -163,19 +163,22 @@ def step(name):
     def wrapper(wrapped, instance: Base, args, kwargs):
         from agent.base import AgentException
 
-        instance.step_record.start(name, instance.job_record.model.id)
+        previous = instance.step_record
+        record = Step()
+        record.start(name, instance.job_record.model.id)
+        instance.step_record = record
         try:
             result = wrapped(*args, **kwargs)
         except AgentException as e:
-            instance.step_record.failure(e.data)
-            raise e
-        except Exception as e:
-            instance.step_record.failure({"traceback": "".join(traceback.format_exc())})
-            raise e
+            record.failure(e.data)
+            raise
+        except Exception:
+            record.failure({"traceback": "".join(traceback.format_exc())})
+            raise
         else:
-            instance.step_record.success(result)
+            record.success(result)
         finally:
-            instance.step_record = None
+            instance.step_record = previous
         return result
 
     return wrapper

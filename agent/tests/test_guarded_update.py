@@ -43,3 +43,34 @@ class GuardedCheckoutTests(unittest.TestCase):
             self.assertEqual(previous, git("rev-parse", "HEAD"))
             self.assertEqual("local tracked edit", tracked.read_text())
             self.assertEqual("local untracked file", untracked.read_text())
+
+
+class GuardedStepTests(unittest.TestCase):
+    def test_nested_step_restores_the_parent_record(self):
+        from unittest.mock import patch
+
+        from agent.job import step
+
+        class Fixture:
+            step_record = None
+            job_record = Mock()
+
+            @step("Parent")
+            def parent(self):
+                self.child()
+                return "complete"
+
+            @step("Child")
+            def child(self):
+                return "ready"
+
+        parent, child = Mock(), Mock()
+        fixture = Fixture()
+        with patch("agent.job.Step", side_effect=[parent, child]):
+            self.assertEqual("complete", fixture.parent())
+
+        parent.start.assert_called_once_with("Parent", fixture.job_record.model.id)
+        child.start.assert_called_once_with("Child", fixture.job_record.model.id)
+        parent.success.assert_called_once_with("complete")
+        child.success.assert_called_once_with("ready")
+        self.assertIsNone(fixture.step_record)

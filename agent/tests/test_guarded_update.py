@@ -74,3 +74,86 @@ class GuardedStepTests(unittest.TestCase):
         parent.success.assert_called_once_with("complete")
         child.success.assert_called_once_with("ready")
         self.assertIsNone(fixture.step_record)
+
+
+class GuardedReceiptLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        import time
+        import uuid
+
+        from agent.inplace_receipt import ReceiptStore
+
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.store = ReceiptStore(self.scratch.name)
+        self.request = {
+            "version": 3,
+            "update_id": uuid.uuid4().hex,
+            "issued_at": int(time.time()),
+            "sites": ["a.invalid", "b.invalid"],
+            "previous_image": "image-old",
+            "image": "image-new",
+            "mounts": [],
+        }
+        self.original = {"a.invalid": False, "b.invalid": True}
+
+    def test_success_keeps_reservation_until_verified_release(self):
+        from agent.inplace_receipt import hold_competing_benches
+
+        transaction = self.store.update(self.request, lambda: {"maintenance": self.original})
+
+        def competing():
+            return hold_competing_benches([self.scratch.name])
+
+        locked = self.assertRaisesRegex(ReceiptRefused, "holds the lock")
+        with transaction, locked, competing():
+            self.fail("Concurrent writer ran")
+        reserved = self.assertRaisesRegex(ReceiptRefused, "requires reconciliation")
+        with reserved, competing():
+            self.fail("Awaiting verification did not retain ownership")
+
+        maintenance = dict.fromkeys(self.original, True)
+        release = Mock(side_effect=lambda original: maintenance.update(original))
+
+        def verify(record):
+            return maintenance.copy()
+
+        for _ in range(2):
+            self.assertEqual(
+                self.store.finalize(self.request, verify, release),
+                {
+                    "outcome": "released",
+                    "maintenance": self.original,
+                },
+            )
+        release.assert_called_once_with(self.original)
+        with hold_competing_benches([self.scratch.name]):
+            self.assertEqual(maintenance, self.original)
+
+    def test_refusal_observes_maintenance_without_releasing(self):
+        release = Mock()
+        evidence = self.store.finalize(self.request, lambda record: self.original, release)
+        self.assertEqual(evidence, {"outcome": "refused", "maintenance": self.original})
+        release.assert_not_called()
+
+    def test_lost_handoff_reply_and_expiry_preserve_verified_evidence(self):
+        from unittest.mock import patch
+
+        files = {site: {"database.sql.gz": "digest"} for site in self.request["sites"]}
+        fault = self.assertRaisesRegex(RuntimeError, "migration fault")
+        with fault, self.store.update(self.request, dict) as record:
+            self.store.seal(record, files)
+            raise RuntimeError("migration fault")
+        with patch("agent.inplace_receipt.time.time", return_value=self.request["issued_at"] + 20000):
+            first = self.store.handoff(self.request, lambda sites: files)
+            self.assertEqual(first, self.store.handoff(self.request, lambda sites: files))
+            with self.assertRaisesRegex(ReceiptRefused, "digests changed"):
+                self.store.handoff(self.request, lambda sites: {})
+
+    def test_worker_exit_keeps_started_record_reserved(self):
+        with self.assertRaises(SystemExit), self.store.update(self.request, dict):
+            raise SystemExit(1)
+        with self.assertRaisesRegex(ReceiptRefused, "reconciliation"):
+            self.store.ensure_unreserved()
+        with self.assertRaisesRegex(ReceiptRefused, "no successful release"):
+            self.store.finalize(self.request, Mock(), Mock())

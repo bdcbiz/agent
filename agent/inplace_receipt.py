@@ -6,13 +6,13 @@ import os
 import re
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
 
 from filelock import FileLock, Timeout
 
-VERSION = 2
+VERSION = 3
 MAX_AGE = 4 * 60 * 60
 MAX_CLOCK_SKEW = 30
 
@@ -27,7 +27,7 @@ def _valid_id(value):
     return value
 
 
-def validate_request(payload):
+def validate_request(payload, *, check_age=True):
     if (
         not isinstance(payload, dict)
         or set(payload)
@@ -40,13 +40,14 @@ def validate_request(payload):
             "image",
             "mounts",
         }
+        or type(payload.get("version")) is not int
         or payload.get("version") != VERSION
     ):
-        raise ReceiptRefused("Guarded update protocol 2 is required")
+        raise ReceiptRefused("Guarded update protocol 3 is required")
     _valid_id(payload.get("update_id"))
     timestamp = payload.get("issued_at")
     now = time.time()
-    if type(timestamp) is not int or not now - MAX_AGE <= timestamp <= now + MAX_CLOCK_SKEW:
+    if type(timestamp) is not int or (check_age and not now - MAX_AGE <= timestamp <= now + MAX_CLOCK_SKEW):
         raise ReceiptRefused("Guarded update request is outside its time window")
     sites = payload.get("sites")
     if (
@@ -95,6 +96,8 @@ def sha256_stream(stream):
 
 def site_digests(directory, tables):
     site = Path(directory)
+    if (site / "database.sql.gz").exists():
+        return {name: file_digest(site / name) for name in ("previous_tables.json", "database.sql.gz")}
     return {
         name: file_digest(site / name)
         for name in ["previous_tables.json", *(f".migrate/{table}.sql.gz" for table in sorted(tables))]
@@ -144,21 +147,24 @@ class ReceiptStore:
         except (OSError, ValueError) as error:
             raise ReceiptRefused("Guarded update receipt is unreadable") from error
 
+    def ensure_unreserved(self):
+        for path in self.root.glob("*.json"):
+            if self._read(path)["phase"] != "finished":
+                raise ReceiptRefused("An earlier guarded update still requires reconciliation")
+
     def _begin(self, payload, runtime):
         validate_request(payload)
         if self._path(payload["update_id"]).exists():
             raise ReceiptRefused("Guarded update request was already used")
-        for path in self.root.glob("*.json"):
-            if self._read(path)["phase"] != "finished":
-                raise ReceiptRefused("An earlier guarded update still requires reconciliation")
-        record = {"request": copy.deepcopy(payload), "runtime": runtime, "phase": "started"}
+        self.ensure_unreserved()
+        record = {"request": copy.deepcopy(payload), "runtime": runtime(), "phase": "started"}
         self._write(record)
         return record
 
     @contextmanager
     def update(self, payload, runtime):
         with self.lock():
-            record = self._begin(payload, runtime())
+            record = self._begin(payload, runtime)
             try:
                 yield record
             except Exception:
@@ -166,7 +172,7 @@ class ReceiptStore:
                 self._write(record)
                 raise
             else:
-                record["phase"] = "finished"
+                record["phase"] = "awaiting_verification"
                 self._write(record)
 
     def seal(self, record, site_files):
@@ -176,11 +182,11 @@ class ReceiptStore:
         self._write(record)
 
     def handoff(self, payload, verify_files):
-        """Consume a failed receipt once and return evidence for an isolated restore."""
+        """Return read-only evidence, including after an earlier reply was lost."""
         with self.lock():
-            validate_request(payload)
+            validate_request(payload, check_age=False)
             record = self._read(self._path(payload["update_id"]))
-            if record["phase"] != "failed":
+            if record["phase"] not in ("failed", "handed-off"):
                 raise ReceiptRefused("Guarded recovery is unavailable for this receipt phase")
             if payload != record["request"]:
                 raise ReceiptRefused("Guarded recovery request does not match the original update")
@@ -191,3 +197,36 @@ class ReceiptStore:
             record["phase"] = "handed-off"
             self._write(record)
             return record
+
+    def finalize(self, payload, verify_runtime, release):
+        """Release the successful hold only after an operator's verified cutover."""
+        with self.lock():
+            validate_request(payload, check_age=False)
+            path = self._path(payload["update_id"])
+            if not path.exists():
+                # The Agent refused before any mutation. Observe only.
+                self.ensure_unreserved()
+                return {"maintenance": verify_runtime(None), "outcome": "refused"}
+            record = self._read(path)
+            if record["request"] != payload or record["phase"] not in ("awaiting_verification", "finished"):
+                raise ReceiptRefused("The guarded update has no successful release evidence")
+            verify_runtime(record)
+            if record["phase"] == "awaiting_verification":
+                release(record["runtime"]["maintenance"])
+                observed = verify_runtime(record)
+                if observed != record["runtime"]["maintenance"]:
+                    raise ReceiptRefused("Site maintenance did not return to its original state")
+                record["phase"] = "finished"
+                self._write(record)
+            return {"maintenance": verify_runtime(record), "outcome": "released"}
+
+
+@contextmanager
+def hold_competing_benches(directories):
+    with ExitStack() as stack:
+        for directory in sorted(set(directories)):
+            if Path(directory).is_dir():
+                ledger = ReceiptStore(directory)
+                stack.enter_context(ledger.lock())
+                ledger.ensure_unreserved()
+        yield

@@ -773,40 +773,48 @@ class Site(Base):
         )
         return dict(row.split("\t") for row in rows.decode().splitlines())
 
+    def inplace_snapshot_estimate(self):
+        result = self._inplace_db(
+            db_client_cli(),
+            [
+                "-NB",
+                "--execute",
+                "SELECT COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) FROM information_schema.TABLES"
+                " WHERE TABLE_SCHEMA = DATABASE()",
+                "--",
+                self.database,
+            ],
+        )
+        return int(result.strip())
+
     def backup_inplace_tables(self, baseline):
         tables = list(self._inplace_inventory())
-        for table in tables:
-            if not re.fullmatch(r"[\w .-]+", table):
-                raise RuntimeError("Unsupported table name in in-place recovery baseline")
-            path = (baseline / ".migrate") / (table + ".sql.gz")
-            with gzip.open(path, "xb") as snapshot:
-                command = [
-                    db_dump_cli(),
-                    "--no-defaults",
-                    "--protocol=tcp",
-                    "--host",
-                    self.host,
-                    "--port",
-                    str(self.db_port),
-                    "--user",
-                    self.user,
-                    "--single-transaction",
-                    "--quick",
-                    "--skip-lock-tables",
-                    "--hex-blob",
-                    "--",
-                    self.database,
-                    table,
-                ]
-                with subprocess.Popen(
-                    command,
-                    env={**os.environ, "MYSQL_PWD": self.password},
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                ) as dump:
-                    shutil.copyfileobj(dump.stdout, snapshot)
-                    if dump.wait():
-                        raise RuntimeError("In-place table snapshot failed")
+        command = [
+            db_dump_cli(),
+            "--no-defaults",
+            "--protocol=tcp",
+            "--host",
+            self.host,
+            "--port",
+            str(self.db_port),
+            "--user",
+            self.user,
+            "--single-transaction",
+            "--quick",
+            "--skip-lock-tables",
+            "--hex-blob",
+            "--",
+            self.database,
+        ]
+        with gzip.open(baseline / "database.sql.gz", "xb") as snapshot, subprocess.Popen(
+            command,
+            env={**os.environ, "MYSQL_PWD": self.password},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as dump:
+            shutil.copyfileobj(dump.stdout, snapshot)
+            if dump.wait():
+                raise RuntimeError("In-place database snapshot failed")
         with (baseline / "previous_tables.json").open("x") as inventory:
             json.dump(tables, inventory)
 

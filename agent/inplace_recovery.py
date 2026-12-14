@@ -55,6 +55,18 @@ def _check_snapshot_directory(directory, tables, fresh, verify_payload):
                     pass
 
 
+def _check_payload(directory, tables, fresh, verify_payload):
+    database = directory.parent / "database.sql.gz"
+    if database.exists():
+        fresh(database)
+        if verify_payload:
+            with gzip.open(database, "rb") as snapshot:
+                while snapshot.read(1024 * 1024):
+                    pass
+    else:
+        _check_snapshot_directory(directory, tables, fresh, verify_payload)
+
+
 def check(site_dir, started_ns, *, verify_payload=False):
     """Fail closed before any site on the bench is restored."""
     site_dir = Path(site_dir)
@@ -74,7 +86,7 @@ def check(site_dir, started_ns, *, verify_payload=False):
         fresh(previous)
         tables = json.loads(previous.read_bytes())
         _validate_table_list(tables)
-        _check_snapshot_directory(directory, tables, fresh, verify_payload)
+        _check_payload(directory, tables, fresh, verify_payload)
     except (OSError, ValueError, EOFError) as error:
         raise RecoveryRefused("In-place recovery refused: unreadable baseline") from error
     return tables

@@ -21,10 +21,9 @@ from agent.base import AgentException
 from agent.builder import ImageBuilder, PatchImageBuilder
 from agent.database import JSONEncoderForSQLQueryResult
 from agent.database_physical_backup import DatabasePhysicalBackup
-from agent.database_physical_restore import DatabasePhysicalRestore
 from agent.database_server import DatabaseServer
 from agent.exceptions import BenchNotExistsException, SiteNotExistsException
-from agent.inplace_receipt import ReceiptRefused, validate_request
+from agent.inplace_receipt import ReceiptRefused, ReceiptStore, hold_competing_benches, validate_request
 from agent.job import Job as AgentJob
 from agent.job import JobModel, connection
 from agent.minio import Minio
@@ -1286,18 +1285,7 @@ def physical_backup_database():
 
 @application.route("/database/physical-restore", methods=["POST"])
 def physical_restore_database():
-    data = request.json
-    job = DatabasePhysicalRestore(
-        backup_db=data["backup_db"],
-        target_db=data["target_db"],
-        target_db_root_password=data["target_db_root_password"],
-        target_db_port=3306,
-        target_db_host=data["private_ip"],
-        backup_db_base_directory=data.get("backup_db_base_directory", ""),
-        restore_specific_tables=data.get("restore_specific_tables", False),
-        tables_to_restore=data.get("tables_to_restore", []),
-    ).create_restore_job()
-    return {"job": job}
+    return {"message": "Legacy physical overwrite is disabled"}, 409
 
 
 @application.route("/database/update-schema-sizes", methods=["POST"])
@@ -1880,12 +1868,13 @@ def all_exception_handler(error):
 def docker_execute(bench: str):
     data = request.json
     _bench = Server().benches[bench]
-    result: ExecuteReturn = _bench.docker_execute(
-        command=data.get("command"),
-        subdir=data.get("subdir"),
-        non_zero_throw=False,
-        as_root=data.get("as_root"),
-    )
+    with hold_competing_benches([_bench.directory]):
+        result: ExecuteReturn = _bench.docker_execute(
+            command=data.get("command"),
+            subdir=data.get("subdir"),
+            non_zero_throw=False,
+            as_root=data.get("as_root"),
+        )
 
     result["start"] = result["start"].isoformat()
     result["end"] = result["end"].isoformat()
@@ -1944,15 +1933,30 @@ def update_inplace_guarded(bench: str):
     try:
         validate_request(guard)
     except ReceiptRefused as error:
-        return {"message": str(error)}, 409
+        return {"guarded_outcome": "refused", "message": str(error)}, 409
     return {"job": Server().benches[bench].update_inplace_guarded(guard, data["apps"])}
+
+
+@application.route("/benches/<string:bench>/finalize_guarded_update", methods=["POST"])
+def finalize_guarded_update(bench: str):
+    try:
+        return Server().benches[bench].finalize_guarded_update(request.get_json(silent=True))
+    except ReceiptRefused as error:
+        return {"message": str(error)}, 409
+
+
+@application.route("/benches/<string:bench>/guarded_site_state", methods=["GET"])
+def guarded_site_state(bench: str):
+    target = Server().benches[bench]
+    with ReceiptStore(target.directory).lock():
+        return {"maintenance": target._guarded_maintenance(sorted(target.sites))}
 
 
 @application.route("/benches/<string:bench>/guarded_recovery_handoff", methods=["POST"])
 def guarded_recovery_handoff(bench: str):
     guard = request.get_json(silent=True)
     try:
-        validate_request(guard)
+        validate_request(guard, check_age=False)
     except ReceiptRefused as error:
         return {"message": str(error)}, 409
     return {"job": Server().benches[bench].guarded_recovery_handoff(guard)}

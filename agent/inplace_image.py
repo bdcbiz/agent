@@ -281,7 +281,12 @@ def _proven_bytecode_differences(image_id, root, committed, running):
     if not differences:
         return {}
     with tempfile.TemporaryDirectory(prefix="guarded-bytecode-") as directory:
-        staged = Path(directory).resolve()
+        private_parent = Path(directory).resolve()
+        private_parent.chmod(0o700)
+        # The daemon binds only this child. The host still requires access
+        # through the Agent-owned parent to reach it and its snapshots.
+        staged = private_parent / "snapshot"
+        staged.mkdir()
         staged.chmod(0o755)
         batch = _bytecode_proof_inputs(committed, running, root, differences, staged)
         if not batch:

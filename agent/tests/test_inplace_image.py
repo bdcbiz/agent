@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shlex
+import stat
 import subprocess
 import sys
 import tarfile
@@ -235,6 +236,24 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
                 }
             ],
         )
+
+    def test_stages_bind_under_private_agent_owned_parent(self):
+        source = {SOURCE_PATH: self.source}
+        proof_calls = []
+
+        def check_mount(image_id, root, staged, batch):
+            self.assertEqual(image_id, IMAGE)
+            self.assertEqual(stat.S_IMODE(staged.parent.stat().st_mode), 0o700)
+            self.assertEqual(staged.parent.stat().st_uid, os.geteuid())
+            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o755)
+            self.assertEqual((staged / "0" / "teachers.py").read_bytes(), self.source)
+            proof_calls.append(staged.parent)
+            return [["stale-timestamp-header", "recompiled"]]
+
+        with patch("agent.inplace_image._run_bytecode_proof", side_effect=check_mount):
+            self.verify({**source, self.cache: self.stale}, {**source, self.cache: self.fresh})
+        self.assertEqual(len(proof_calls), 1)
+        self.assertFalse(proof_calls[0].exists())
 
     def test_refuses_untrusted_or_writable_verifier_before_running_it(self):
         committed = {SOURCE_PATH: self.source, self.cache: self.stale}

@@ -205,6 +205,21 @@ class LegacyCommitBaselineTests(unittest.TestCase):
         with self.assertRaisesRegex(ReceiptRefused, "current container start"):
             self.bench._guarded_runtime(self.payload)
 
+    def test_accepts_mount_order_change_during_verification(self):
+        sites = {"Destination": "/sites", "Source": "/host/sites", "Type": "bind", "Mode": "rw", "RW": True}
+        logs = {"Destination": "/logs", "Source": "/host/logs", "Type": "bind", "Mode": "rw", "RW": True}
+        self.live[4] = [sites, logs]
+        self.next_live = [*self.live[:4], [logs, sites]]
+        runtime = self.bench._guarded_runtime(self.payload)
+        self.assertEqual(runtime["mounts"], [logs, sites])
+
+    def test_refuses_real_mount_change_during_verification(self):
+        sites = {"Destination": "/sites", "Source": "/host/sites", "Type": "bind", "Mode": "rw", "RW": True}
+        self.live[4] = [sites]
+        self.next_live = [*self.live[:4], [{**sites, "Mode": "ro", "RW": False}]]
+        with self.assertRaisesRegex(ReceiptRefused, "changed during verification"):
+            self.bench._guarded_runtime(self.payload)
+
     def test_refuses_restart_during_verification(self):
         self.next_live = [*self.live]
         self.next_live[3] = "2026-12-14T15:25:00.000000000Z"

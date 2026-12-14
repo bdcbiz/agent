@@ -1120,13 +1120,7 @@ class Bench(Base):
         if request["previous_image"] != self.bench_config["docker_image"]:
             raise ReceiptRefused("Guarded update previous image differs from bench configuration")
 
-        runtime_format = (
-            "[{{json .Id}},{{json .Image}},{{json .State.Running}},"
-            "{{json .State.StartedAt}},{{json .Mounts}}]"
-        )
-
-        runtime_query = ["container", "inspect", "--format", runtime_format, self.name]
-        observed = docker_inspect(runtime_query)
+        observed = self._inspect_guarded_runtime()
         container_id, image_id, running, started_at, mount_rows = observed
         self._verify_guarded_mounts(request["mounts"], mount_rows, container_id)
         if not running:
@@ -1154,9 +1148,21 @@ class Bench(Base):
             runtime["app_tree_sha256"] = verify_app_content(
                 CONTAINER_BENCH, container_id, mount_rows, local_id
             )
-        if docker_inspect(runtime_query) != observed or docker_inspect(image_query) != local_id:
+        if self._inspect_guarded_runtime() != observed or docker_inspect(image_query) != local_id:
             raise ReceiptRefused("The guarded container or previous image changed during verification")
         return runtime
+
+    def _inspect_guarded_runtime(self):
+        runtime_format = (
+            "[{{json .Id}},{{json .Image}},{{json .State.Running}},"
+            "{{json .State.StartedAt}},{{json .Mounts}}]"
+        )
+
+        runtime_query = ["container", "inspect", "--format", runtime_format, self.name]
+
+        container_id, image_id, running, started_at, mounts = docker_inspect(runtime_query)
+        mounts = sorted(mounts, key=lambda row: (row["Destination"], row["Source"], row["Type"], row["Mode"]))
+        return container_id, image_id, running, started_at, mounts
 
     def _guarded_commit_evidence(self, previous_image, identity, started_at, recent_commit):
         if recent_commit is not None and recent_commit not in (

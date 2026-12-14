@@ -279,41 +279,45 @@ class ContextManager(Base, JobMixin):
             if not path.exists():
                 missing.append(app)
                 continue
-            # A warm cache may be used only for the same clean remote and exact checkout.
-            git_directory = path / ".git"
-            if (
-                path.is_symlink()
-                or git_directory.is_symlink()
-                or (git_directory / "config").is_symlink()
-                or (git_directory / "FETCH_HEAD").exists()
-            ):
-                raise CloneError("Private clone cache must be rebuilt")
-            local_config = subprocess.run(
-                ["git", "config", "--local", "--no-includes", "--name-only", "--list"],
-                cwd=path,
-                capture_output=True,
-                text=True,
-            )
-            expected_keys = {
-                "core.repositoryformatversion",
-                "core.filemode",
-                "core.bare",
-                "core.logallrefupdates",
-                "remote.origin.url",
-                "remote.origin.fetch",
-                "credential.helper",
-            }
-            if local_config.returncode or set(local_config.stdout.splitlines()) - expected_keys:
-                raise CloneError("Private clone cache configuration changed")
-            checks = (
-                ("git rev-parse HEAD", app["hash"]),
-                ("git config --local --get remote.origin.url", app["url"]),
-            )
-            for command, expected in checks:
-                result = subprocess.run(shlex.split(command), cwd=path, capture_output=True, text=True)
-                if result.returncode or result.stdout.strip() != expected:
-                    raise CloneError("Private clone cache identity changed")
+            self._verify_private_clone_cache(path, app)
         return missing
+
+    @staticmethod
+    def _verify_private_clone_cache(path: Path, app: AppInfo) -> None:
+        # A warm cache may be used only for the same clean remote and exact checkout.
+        git_directory = path / ".git"
+        if (
+            path.is_symlink()
+            or git_directory.is_symlink()
+            or (git_directory / "config").is_symlink()
+            or (git_directory / "FETCH_HEAD").exists()
+        ):
+            raise CloneError("Private clone cache must be rebuilt")
+        local_config = subprocess.run(
+            ["git", "config", "--local", "--no-includes", "--name-only", "--list"],
+            cwd=path,
+            capture_output=True,
+            text=True,
+        )
+        expected_keys = {
+            "core.repositoryformatversion",
+            "core.filemode",
+            "core.bare",
+            "core.logallrefupdates",
+            "remote.origin.url",
+            "remote.origin.fetch",
+            "credential.helper",
+        }
+        if local_config.returncode or set(local_config.stdout.splitlines()) - expected_keys:
+            raise CloneError("Private clone cache configuration changed")
+        checks = (
+            ("git rev-parse HEAD", app["hash"]),
+            ("git config --local --get remote.origin.url", app["url"]),
+        )
+        for command, expected in checks:
+            result = subprocess.run(shlex.split(command), cwd=path, capture_output=True, text=True)
+            if result.returncode or result.stdout.strip() != expected:
+                raise CloneError("Private clone cache identity changed")
 
     @step("Clone Repositories")
     def clone_repositories(self):

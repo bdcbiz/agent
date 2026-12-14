@@ -22,11 +22,12 @@ from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import urlparse
 
 import requests
-from peewee import PeeweeException
+from peewee import Case, PeeweeException, fn
 
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
+from agent.inplace_image import docker_inspect, docker_timestamp, verify_app_content
 from agent.inplace_receipt import (
     ReceiptRefused,
     ReceiptStore,
@@ -1111,7 +1112,7 @@ class Bench(Base):
     def update_inplace(self, sites, image, apps, update_id=None):
         raise ReceiptRefused("Legacy in-place update is disabled")
 
-    def _guarded_runtime(self, request):
+    def _guarded_runtime(self, request, *, prove_app_content=True):
         if not self.bench_config.get("single_container"):
             raise ReceiptRefused("Guarded in-place update requires a single container")
         if set(request["sites"]) != set(self.sites):
@@ -1119,29 +1120,22 @@ class Bench(Base):
         if request["previous_image"] != self.bench_config["docker_image"]:
             raise ReceiptRefused("Guarded update previous image differs from bench configuration")
 
-        def inspect(args):
-            result = subprocess.run(
-                ["docker", *args],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-            return json.loads(result.stdout)
-
-        container_id, image_id, running, mount_rows = inspect(
-            [
-                "container",
-                "inspect",
-                "--format",
-                "[{{json .Id}},{{json .Image}},{{json .State.Running}},{{json .Mounts}}]",
-                self.name,
-            ]
+        runtime_format = (
+            "[{{json .Id}},{{json .Image}},{{json .State.Running}},"
+            "{{json .State.StartedAt}},{{json .Mounts}}]"
         )
+
+        runtime_query = ["container", "inspect", "--format", runtime_format, self.name]
+        observed = docker_inspect(runtime_query)
+        container_id, image_id, running, started_at, mount_rows = observed
         self._verify_guarded_mounts(request["mounts"], mount_rows, container_id)
         if not running:
             raise ReceiptRefused("Guarded update requires the previous container to be running")
-        local_id = inspect(["image", "inspect", "--format", "{{json .Id}}", request["previous_image"]])
-        verified_commit = {
+        previous_image = request["previous_image"]
+
+        image_query = ["image", "inspect", "--format", "{{json .Id}}", previous_image]
+        local_id = docker_inspect(image_query)
+        identity = {
             "container_id": container_id,
             "startup_image_id": image_id,
             "committed_image_id": local_id,
@@ -1149,92 +1143,108 @@ class Bench(Base):
         runtime = {
             "image_id": local_id,
             "container_id": container_id,
+            "started_at": started_at,
             "mounts": mount_rows,
         }
-        guarded_commit = self.bench_config.get("guarded_inplace_commit")
-        if image_id != local_id and guarded_commit != verified_commit:
-            if guarded_commit is not None:
-                raise ReceiptRefused("Guarded update previous image does not match the running image")
-            runtime["legacy_commit"] = self._verified_legacy_commit(
-                inspect, request["previous_image"], verified_commit
-            )
+        recent_commit = self.bench_config.get("guarded_inplace_commit")
         runtime["maintenance"] = self._guarded_maintenance(request["sites"], container_id)
+        if image_id != local_id:
+            runtime.update(self._guarded_commit_evidence(previous_image, identity, started_at, recent_commit))
+        if prove_app_content:
+            runtime["app_tree_sha256"] = verify_app_content(
+                CONTAINER_BENCH, container_id, mount_rows, local_id
+            )
+        if docker_inspect(runtime_query) != observed or docker_inspect(image_query) != local_id:
+            raise ReceiptRefused("The guarded container or previous image changed during verification")
         return runtime
 
-    def _verified_legacy_commit(self, inspect, previous_image, identity):
-        """Correlate a pre-receipt commit with this exact live container and image."""
-        refused = "Guarded update previous image does not match the running image"
-        container_id = identity["container_id"]
-        startup_id = identity["startup_image_id"]
-        committed_id = identity["committed_image_id"]
-        if not re.fullmatch(r"[a-f0-9]{64}", container_id) or not re.fullmatch(
-            r"[A-Za-z0-9./:_-]+-inplace-[0-9]+", previous_image
+    def _guarded_commit_evidence(self, previous_image, identity, started_at, recent_commit):
+        if recent_commit is not None and recent_commit not in (
+            identity,
+            {**identity, "started_at": started_at},
         ):
-            raise ReceiptRefused(refused)
+            raise ReceiptRefused("Guarded update previous image does not match the running image")
+        self._verify_commit_image(identity, started_at)
+        evidence = {}
+        if recent_commit is None:
+            evidence["legacy_commit"] = self._verified_legacy_commit(previous_image, identity)
+        return evidence
 
-        # A sibling commit from the same base is insufficient. The completed
-        # Agent step must identify this container and return this immutable ID.
+    @staticmethod
+    def _verify_commit_image(identity, started_at):
+        committed_id = identity["committed_image_id"]
+        startup_id = identity["startup_image_id"]
         try:
-            prior = (
-                StepModel.select(StepModel, JobModel)
-                .join(JobModel)
-                .where(
-                    StepModel.name == "Commit Container Changes",
-                    StepModel.data.contains(container_id[:12]),
-                    JobModel.name == "Update Bench In Place",
-                )
-                .order_by(StepModel.id.desc())
-                .first()
-            )
-            if not prior or prior.status != "Success" or prior.job.status != "Success":
-                raise ReceiptRefused(refused)
-            step_data = json.loads(prior.data or "{}")
-            command = step_data.get("command", "").split()
-            if (
-                len(command) != 4
-                or command[:2] != ["docker", "commit"]
-                or command[2] not in (container_id, container_id[:12])
-                or command[3] != previous_image
-                or step_data.get("output", "").strip() != committed_id
-                or step_data.get("returncode") != 0
-            ):
-                raise ReceiptRefused(refused)
-            parent, layers = inspect(
+            parent, layers, created = docker_inspect(
                 [
                     "image",
                     "inspect",
                     "--format",
-                    '[{{json (index . "Parent")}},{{json .RootFS.Layers}}]',
+                    '[{{json (index . "Parent")}},{{json .RootFS.Layers}},{{json .Created}}]',
                     committed_id,
                 ]
             )
-            startup_layers = inspect(
-                [
-                    "image",
-                    "inspect",
-                    "--format",
-                    "{{json .RootFS.Layers}}",
-                    startup_id,
-                ]
+            startup_layers = docker_inspect(
+                ["image", "inspect", "--format", "{{json .RootFS.Layers}}", startup_id]
             )
-            observed = inspect(
-                [
-                    "container",
-                    "inspect",
-                    "--format",
-                    "[{{json .Id}},{{json .Image}},{{json .State.Running}}]",
-                    self.name,
-                ]
-            )
-            resolved = inspect(["image", "inspect", "--format", "{{json .Id}}", previous_image])
+            # Docker dates both events on the same engine. A commit from an
+            # earlier run of this container cannot represent this run.
+            started = docker_timestamp(started_at)
+            committed = docker_timestamp(created)
             if (
                 parent != startup_id
                 or not isinstance(layers, list)
                 or not isinstance(startup_layers, list)
-                or len(layers) != len(startup_layers) + 1
                 or layers[:-1] != startup_layers
-                or observed != [container_id, startup_id, True]
-                or resolved != committed_id
+                or len(layers) != len(startup_layers) + 1
+                or committed <= started
+            ):
+                raise ReceiptRefused("The commit image does not belong to the current container start")
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ReceiptRefused("Could not verify the guarded commit image and its creation time") from error
+
+    def _verified_legacy_commit(self, previous_image, identity):
+        """Look up the legacy audit record by bench, tag and immutable image ID."""
+        refused = "Guarded update previous image does not match the running image"
+        container_id = identity["container_id"]
+        committed_id = identity["committed_image_id"]
+        if not re.fullmatch(r"[a-f0-9]{64}", container_id) or not re.fullmatch(
+            r"sha256:[a-f0-9]{64}", committed_id
+        ):
+            raise ReceiptRefused(refused)
+
+        try:
+            matches = []
+            data_json = Case(None, [(fn.JSON_VALID(StepModel.data), StepModel.data)], "{}")
+            commits = (
+                StepModel.select(StepModel, JobModel)
+                .join(JobModel)
+                .where(
+                    StepModel.name == "Commit Container Changes",
+                    JobModel.name == "Update Bench In Place",
+                    fn.JSON_EXTRACT(data_json, "$.directory") == self.directory,
+                    fn.TRIM(fn.JSON_EXTRACT(data_json, "$.output")) == committed_id,
+                )
+            )
+            for step_record in commits.iterator():
+                data = json.loads(step_record.data or "{}")
+                command = data.get("command", "").split()
+                if len(command) == 4 and command[:2] == ["docker", "commit"] and command[3] == previous_image:
+                    matches.append((step_record, data.get("returncode"), command[2]))
+
+            if len(matches) != 1:
+                raise ReceiptRefused(refused)
+            prior, returncode, recorded_container = matches[0]
+            # Old Docker emitted a shortened operand. Resolve the recorded
+            # operand itself and require the full identity returned by Docker.
+            if (
+                prior.status != "Success"
+                or prior.job.status != "Success"
+                or type(returncode) is not int
+                or returncode != 0
+                or not re.fullmatch(r"(?:[a-f0-9]{12}|[a-f0-9]{64})", recorded_container)
+                or docker_inspect(["container", "inspect", "--format", "{{json .Id}}", recorded_container])
+                != container_id
             ):
                 raise ReceiptRefused(refused)
         except (
@@ -1494,8 +1504,15 @@ print(json.dumps(states))
             expected_image = self.bench_config["docker_image"]
             if record and expected_image not in (request["previous_image"], request["image"]):
                 raise ReceiptRefused("The guarded update image changed before verification")
-            runtime = self._guarded_runtime({**request, "previous_image": expected_image})
-            if record and runtime["container_id"] != record["runtime"]["container_id"]:
+            # The update worker proved the rollback image before making any
+            # changes. Recheck runtime identity and maintenance during release.
+            runtime = self._guarded_runtime(
+                {**request, "previous_image": expected_image}, prove_app_content=False
+            )
+            if record and (
+                runtime["container_id"] != record["runtime"]["container_id"]
+                or runtime["started_at"] != record["runtime"].get("started_at", runtime["started_at"])
+            ):
                 raise ReceiptRefused("The guarded update container changed before verification")
             self._guarded_container_id = runtime["container_id"]
             return runtime["maintenance"]
@@ -1525,12 +1542,15 @@ print(json.dumps(states))
 
     def _perform_guarded_update(self, request, apps, ledger, receipt):
         sites = [self.sites[name] for name in request["sites"]]
+        runtime = receipt["runtime"]
+        container_id = runtime["container_id"]
+        started_at = runtime["started_at"]
+        self._verify_guarded_start(container_id, started_at)
         if not apps:
             for site in sites:
                 site._enable_maintenance_mode()
             return
 
-        container_id = receipt["runtime"]["container_id"]
         backup_targets = self._guarded_backup_targets(sites)
         self._guarded_maintenance(request["sites"], container_id, backup_targets)
         baseline = self.prepare_inplace_baseline(sites, request["update_id"])
@@ -1549,7 +1569,7 @@ print(json.dumps(states))
             self.migrate_sites(request["sites"])
         if should_run["rebuild_frontend"]:
             self.rebuild(apps=[app["app"] for app in apps], is_inplace=True)
-        self.commit_container_changes(request["image"], receipt["runtime"]["container_id"])
+        self.commit_container_changes(request["image"], container_id, started_at)
         self.restart(web_only=False)
 
     @step("Pull App Changes")
@@ -1677,15 +1697,24 @@ print(json.dumps(states))
         site._enable_maintenance_mode()
         return site._migrate(skip_search_index, skip_failing_patches)
 
-    @step("Commit Container Changes")
-    def commit_container_changes(self, image: str, expected_container_id: str):
-        identity = self.execute(
-            f"""docker container inspect --format '[{{{{json .Id}}}},{{{{json .Image}}}}]' {self.name}"""
+    def _verify_guarded_start(self, container_id, started_at):
+        observed_id, startup_image_id, observed_start, running = docker_inspect(
+            [
+                "container",
+                "inspect",
+                "--format",
+                "[{{json .Id}},{{json .Image}},{{json .State.StartedAt}},{{json .State.Running}}]",
+                self.name,
+            ]
         )
-        container_id, startup_image_id = json.loads(identity["output"])
-        if container_id != expected_container_id:
-            raise ReceiptRefused("The guarded update container changed before commit")
-        res = self.execute(f"docker commit {container_id} {image}")
+        if observed_id != container_id or observed_start != started_at or not running:
+            raise ReceiptRefused("The guarded container changed after preflight")
+        return startup_image_id
+
+    @step("Commit Container Changes")
+    def commit_container_changes(self, image: str, container_id: str, started_at: str):
+        startup_image_id = self._verify_guarded_start(container_id, started_at)
+        res = self.execute(["docker", "commit", container_id, image])
         self._update_config(
             bench_config={
                 "docker_image": image,
@@ -1693,6 +1722,7 @@ print(json.dumps(states))
                     "container_id": container_id,
                     "startup_image_id": startup_image_id,
                     "committed_image_id": res["output"],
+                    "started_at": started_at,
                 },
             }
         )

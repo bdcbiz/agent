@@ -1949,7 +1949,7 @@ def finalize_guarded_update(bench: str):
 def guarded_site_state(bench: str):
     target = Server().benches[bench]
     with ReceiptStore(target.directory).lock():
-        return {"maintenance": target._guarded_maintenance(sorted(target.sites))}
+        return {"maintenance": target.guarded_site_state(sorted(target.sites))}
 
 
 @application.route("/benches/<string:bench>/guarded_recovery_handoff", methods=["POST"])

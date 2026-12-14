@@ -1191,7 +1191,10 @@ class Bench(Base):
         if set(names) != set(sites):
             raise ReceiptRefused("Guarded maintenance verification needs every site on the bench")
         common = self.config.get("maintenance_mode", False)
-        return {name: bool(sites[name].config.get("maintenance_mode", common)) for name in names}
+        return {
+            name: sites[name].config.get("maintenance_mode", common) not in (None, False, 0, "0")
+            for name in names
+        }
 
     def _guarded_preflight(self, request, apps):
         runtime = self._guarded_runtime(request)
@@ -1244,8 +1247,20 @@ class Bench(Base):
         finally:
             self.__dict__.pop("_guarded_container_id", None)
 
+    def guarded_site_state(self, names):
+        running = subprocess.run(
+            ["docker", "container", "inspect", "--format", "{{.State.Running}}", self.name],
+            capture_output=True,
+            text=True,
+        )
+        if running.returncode or running.stdout.strip() != "true":
+            raise ReceiptRefused("The previous container is unavailable for refusal verification")
+        return self._guarded_maintenance(names)
+
     def finalize_guarded_update(self, request):
         def verify_runtime(record):
+            if record is None:
+                return self.guarded_site_state(request["sites"])
             expected_image = self.bench_config["docker_image"]
             if record and expected_image not in (request["previous_image"], request["image"]):
                 raise ReceiptRefused("The guarded update image changed before verification")

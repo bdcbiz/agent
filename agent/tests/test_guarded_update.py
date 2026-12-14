@@ -323,16 +323,22 @@ db = SimpleNamespace(sql=lambda query: [("fixture", "fixture-db", 3306, 1)])
                     '{"maintenance_mode": 1, "db_host": "fixture-db", "db_name": "fixture"}'
                 )
                 self.assertEqual(
-                    Bench._guarded_maintenance(bench, list(bench.sites), "fixture", sites),
+                    Bench._guarded_maintenance(
+                        bench, list(bench.sites), "fixture", Bench._guarded_backup_targets(sites)
+                    ),
                     {"a.test": False, "b.test": True},
                 )
                 environment["FIXTURE_DB_HOST"] = "different-db"
                 with self.assertRaisesRegex(ReceiptRefused, "backup target"):
-                    Bench._guarded_maintenance(bench, list(bench.sites), "fixture", sites)
+                    Bench._guarded_maintenance(
+                        bench, list(bench.sites), "fixture", Bench._guarded_backup_targets(sites)
+                    )
                 environment.clear()
                 sites[0].inplace_database_target.return_value[1][-1] = "2"
                 with self.assertRaisesRegex(ReceiptRefused, "backup target"):
-                    Bench._guarded_maintenance(bench, list(bench.sites), "fixture", sites)
+                    Bench._guarded_maintenance(
+                        bench, list(bench.sites), "fixture", Bench._guarded_backup_targets(sites)
+                    )
 
 
 class GuardedConfigEndpointTests(unittest.TestCase):

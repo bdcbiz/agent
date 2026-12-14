@@ -1221,15 +1221,16 @@ class Bench(Base):
             if readable.returncode:
                 raise ReceiptRefused("A documented bench mount is unreadable to the application user")
 
-    def _guarded_maintenance(self, names, container_id, backup_sites=None):
+    @staticmethod
+    def _guarded_backup_targets(sites):
+        try:
+            return {site.name: site.inplace_database_target() for site in sites}
+        except (RuntimeError, ValueError, OSError) as error:
+            raise ReceiptRefused("Cannot verify the guarded backup database target") from error
+
+    def _guarded_maintenance(self, names, container_id, backup_targets=None):
         if set(names) != set(self.sites):
             raise ReceiptRefused("Guarded maintenance verification needs every site on the bench")
-        targets = {}
-        if backup_sites is not None:
-            try:
-                targets = {site.name: site.inplace_database_target() for site in backup_sites}
-            except (RuntimeError, ValueError, OSError) as error:
-                raise ReceiptRefused("Cannot verify the guarded backup database target") from error
         # Use the image's Frappe configuration loader, including extra_config and
         # the environment of docker exec (also used by bench migrate).
         script = """
@@ -1283,7 +1284,7 @@ print(json.dumps(states))
                 script,
                 *names,
             ],
-            input=json.dumps(targets),
+            input=json.dumps(backup_targets or {}),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -1322,7 +1323,8 @@ print(json.dumps(states))
                 raise ReceiptRefused("Guarded update would overwrite local app changes")
             changed.append(app)
         if changed:
-            self._guarded_maintenance(request["sites"], runtime["container_id"], self.sites.values())
+            backup_targets = self._guarded_backup_targets(self.sites.values())
+            self._guarded_maintenance(request["sites"], runtime["container_id"], backup_targets)
             estimated_db_bytes = sum(site.inplace_snapshot_estimate() for site in self.sites.values())
         if shutil.disk_usage(self.sites_directory).free < 2 * estimated_db_bytes:
             raise ReceiptRefused("Insufficient space for a guarded baseline")
@@ -1389,8 +1391,8 @@ print(json.dumps(states))
         self._verify_guarded_binds(
             {destination: self.sites_directory}, {destination: site_rows[0]}, json.loads(container_id)
         )
-        backup_sites = self.sites.values() if verify_database else None
-        return self._guarded_maintenance(names, json.loads(container_id), backup_sites)
+        backup_targets = self._guarded_backup_targets(self.sites.values()) if verify_database else None
+        return self._guarded_maintenance(names, json.loads(container_id), backup_targets)
 
     def finalize_guarded_update(self, request):
         def verify_runtime(record):
@@ -1436,8 +1438,12 @@ print(json.dumps(states))
             return
 
         container_id = receipt["runtime"]["container_id"]
-        self._guarded_maintenance(request["sites"], container_id, sites)
-        ledger.seal(receipt, self.prepare_inplace_baseline(sites, request["update_id"]))
+        backup_targets = self._guarded_backup_targets(sites)
+        self._guarded_maintenance(request["sites"], container_id, backup_targets)
+        baseline = self.prepare_inplace_baseline(sites, request["update_id"])
+        ledger.seal(receipt, baseline)
+        if self._guarded_backup_targets(sites) != backup_targets:
+            raise ReceiptRefused("The guarded backup database target changed during the snapshot")
         diff_dict = self.pull_app_changes(apps)["diff"]
         should_run = get_should_run_update_phase(diff_dict)
         node = should_run["setup_requirements_node"]
@@ -1445,7 +1451,7 @@ print(json.dumps(states))
         if node or python:
             self.setup_requirements(node, python)
         if should_run["migrate_sites"]:
-            if not all(self._guarded_maintenance(request["sites"], container_id, sites).values()):
+            if not all(self._guarded_maintenance(request["sites"], container_id, backup_targets).values()):
                 raise ReceiptRefused("Guarded migration requires effective maintenance for every site")
             self.migrate_sites(request["sites"])
         if should_run["rebuild_frontend"]:

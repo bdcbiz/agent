@@ -1145,8 +1145,13 @@ class Bench(Base):
         if image_id != local_id:
             runtime.update(self._guarded_commit_evidence(previous_image, identity, started_at, recent_commit))
         if prove_app_content:
+            runtime["accepted_bytecode_differences"] = []
             runtime["app_tree_sha256"] = verify_app_content(
-                CONTAINER_BENCH, container_id, mount_rows, local_id
+                CONTAINER_BENCH,
+                container_id,
+                mount_rows,
+                local_id,
+                bytecode_evidence=runtime["accepted_bytecode_differences"],
             )
         if self._inspect_guarded_runtime() != observed or docker_inspect(image_query) != local_id:
             raise ReceiptRefused("The guarded container or previous image changed during verification")

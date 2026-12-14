@@ -1175,6 +1175,10 @@ class Bench(Base):
         expected = self._guarded_mount_sources(mounts)
         if set(actual) != set(expected):
             raise ReceiptRefused("Bench mount inventory differs from the guarded request")
+        self._verify_guarded_binds(expected, actual, container_id)
+
+    @staticmethod
+    def _verify_guarded_binds(expected, actual, container_id):
         for destination, source in expected.items():
             mounted = actual[destination]
             if (
@@ -1269,13 +1273,31 @@ class Bench(Base):
             self.__dict__.pop("_guarded_container_id", None)
 
     def guarded_site_state(self, names):
-        running = subprocess.run(
-            ["docker", "container", "inspect", "--format", "{{.State.Running}}", self.name],
+        inspected = subprocess.run(
+            [
+                "docker",
+                "container",
+                "inspect",
+                "--format",
+                "{{json .State.Running}} {{json .Id}} {{json .Mounts}}",
+                self.name,
+            ],
             capture_output=True,
             text=True,
         )
-        if running.returncode or running.stdout.strip() != "true":
+        if inspected.returncode:
             raise ReceiptRefused("The previous container is unavailable for refusal verification")
+        running, container_id, mount_rows = inspected.stdout.split(" ", 2)
+        if running != "true":
+            raise ReceiptRefused("The previous container is unavailable for refusal verification")
+        mount_rows = json.loads(mount_rows)
+        destination = "/home/frappe/frappe-bench/sites"
+        site_rows = [row for row in mount_rows if row["Destination"] == destination]
+        if len(site_rows) != 1:
+            raise ReceiptRefused("Cannot verify maintenance without the expected sites bind")
+        self._verify_guarded_binds(
+            {destination: self.sites_directory}, {destination: site_rows[0]}, json.loads(container_id)
+        )
         return self._guarded_maintenance(names)
 
     def finalize_guarded_update(self, request):

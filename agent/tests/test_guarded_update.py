@@ -207,6 +207,7 @@ class GuardedStandardMountTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             bench = Mock(spec=Bench)
+            bench._verify_guarded_binds.side_effect = Bench._verify_guarded_binds
             bench._guarded_mount_sources.side_effect = lambda mounts: Bench._guarded_mount_sources(
                 bench, mounts
             )

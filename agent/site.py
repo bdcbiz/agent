@@ -745,12 +745,22 @@ class Site(Base):
 
     def _inplace_db(self, cli, args, input_file=None, output=subprocess.PIPE):
         command = [
-            cli, "--protocol=tcp", "--host", self.host, "--port", str(self.db_port),
-            "--user", self.user, *args,
+            cli,
+            "--protocol=tcp",
+            "--host",
+            self.host,
+            "--port",
+            str(self.db_port),
+            "--user",
+            self.user,
+            *args,
         ]
         result = subprocess.run(
-            command, env={**os.environ, "MYSQL_PWD": self.password},
-            stdin=input_file, stdout=output, stderr=subprocess.DEVNULL,
+            command,
+            env={**os.environ, "MYSQL_PWD": self.password},
+            stdin=input_file,
+            stdout=output,
+            stderr=subprocess.DEVNULL,
         )
         if result.returncode:
             raise RuntimeError("In-place recovery database command failed")
@@ -770,13 +780,27 @@ class Site(Base):
             path = (baseline / ".migrate") / (table + ".sql.gz")
             with gzip.open(path, "xb") as snapshot:
                 command = [
-                    db_dump_cli(), "--protocol=tcp", "--host", self.host, "--port",
-                    str(self.db_port), "--user", self.user, "--single-transaction",
-                    "--quick", "--skip-lock-tables", "--hex-blob", "--", self.database, table,
+                    db_dump_cli(),
+                    "--protocol=tcp",
+                    "--host",
+                    self.host,
+                    "--port",
+                    str(self.db_port),
+                    "--user",
+                    self.user,
+                    "--single-transaction",
+                    "--quick",
+                    "--skip-lock-tables",
+                    "--hex-blob",
+                    "--",
+                    self.database,
+                    table,
                 ]
                 with subprocess.Popen(
-                    command, env={**os.environ, "MYSQL_PWD": self.password},
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    command,
+                    env={**os.environ, "MYSQL_PWD": self.password},
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                 ) as dump:
                     shutil.copyfileobj(dump.stdout, snapshot)
                     if dump.wait():

@@ -31,6 +31,30 @@ def archive(site_dir, update_id):
     return target
 
 
+def _validate_table_list(tables):
+    if not isinstance(tables, list) or not tables:
+        raise RecoveryRefused("In-place recovery refused: invalid previous table list")
+    if any(not isinstance(table, str) or not re.fullmatch(r"[\w .-]+", table) for table in tables):
+        raise RecoveryRefused("In-place recovery refused: invalid previous table list")
+    if len(tables) != len(set(tables)):
+        raise RecoveryRefused("In-place recovery refused: invalid previous table list")
+
+
+def _check_snapshot_directory(directory, tables, fresh, verify_payload):
+    if not directory.is_dir() or directory.is_symlink():
+        raise RecoveryRefused("In-place recovery refused: missing snapshot directory")
+    expected = {table + ".sql.gz" for table in tables}
+    if {entry.name for entry in directory.iterdir()} != expected:
+        raise RecoveryRefused("In-place recovery refused: snapshot inventory mismatch")
+    for name in expected:
+        path = directory / name
+        fresh(path)
+        if verify_payload:
+            with gzip.open(path, "rb") as snapshot:
+                while snapshot.read(1024 * 1024):
+                    pass
+
+
 def check(site_dir, started_ns, *, verify_payload=False):
     """Fail closed before any site on the bench is restored."""
     site_dir = Path(site_dir)
@@ -49,23 +73,8 @@ def check(site_dir, started_ns, *, verify_payload=False):
         previous = site_dir / "previous_tables.json"
         fresh(previous)
         tables = json.loads(previous.read_bytes())
-        if (not isinstance(tables, list) or not tables
-                or any(not isinstance(table, str) or not re.fullmatch(r"[\w .-]+", table)
-                       for table in tables)
-                or len(tables) != len(set(tables))):
-            raise RecoveryRefused("In-place recovery refused: invalid previous table list")
-        if not directory.is_dir() or directory.is_symlink():
-            raise RecoveryRefused("In-place recovery refused: missing snapshot directory")
-        expected = {table + ".sql.gz" for table in tables}
-        if {entry.name for entry in directory.iterdir()} != expected:
-            raise RecoveryRefused("In-place recovery refused: snapshot inventory mismatch")
-        for name in expected:
-            path = directory / name
-            fresh(path)
-            if verify_payload:
-                with gzip.open(path, "rb") as snapshot:
-                    while snapshot.read(1024 * 1024):
-                        pass
+        _validate_table_list(tables)
+        _check_snapshot_directory(directory, tables, fresh, verify_payload)
     except (OSError, ValueError, EOFError) as error:
         raise RecoveryRefused("In-place recovery refused: unreadable baseline") from error
     return tables

@@ -1,14 +1,14 @@
 """Persistent, single-consumer recovery evidence. Never runs a restore."""
 
-from contextlib import contextmanager
 import copy
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import time
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
 
 from filelock import FileLock, Timeout
 
@@ -28,9 +28,20 @@ def _valid_id(value):
 
 
 def validate_request(payload):
-    if (not isinstance(payload, dict) or set(payload) != {
-        "version", "update_id", "issued_at", "sites", "previous_image", "image", "mounts",
-    } or payload.get("version") != VERSION):
+    if (
+        not isinstance(payload, dict)
+        or set(payload)
+        != {
+            "version",
+            "update_id",
+            "issued_at",
+            "sites",
+            "previous_image",
+            "image",
+            "mounts",
+        }
+        or payload.get("version") != VERSION
+    ):
         raise ReceiptRefused("Guarded update protocol 2 is required")
     _valid_id(payload.get("update_id"))
     timestamp = payload.get("issued_at")
@@ -38,23 +49,31 @@ def validate_request(payload):
     if type(timestamp) is not int or not now - MAX_AGE <= timestamp <= now + MAX_CLOCK_SKEW:
         raise ReceiptRefused("Guarded update request is outside its time window")
     sites = payload.get("sites")
-    if (not isinstance(sites, list) or not sites
-            or any(not isinstance(site, str)
-                   or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", site) for site in sites)
-            or sites != sorted(set(sites))):
+    if (
+        not isinstance(sites, list)
+        or not sites
+        or any(
+            not isinstance(site, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", site)
+            for site in sites
+        )
+        or sites != sorted(set(sites))
+    ):
         raise ReceiptRefused("Guarded update must name an exact sorted site set")
-    if any(not isinstance(payload.get(key), str) or not payload[key]
-           for key in ("previous_image", "image")):
+    if any(not isinstance(payload.get(key), str) or not payload[key] for key in ("previous_image", "image")):
         raise ReceiptRefused("Guarded update needs the previous and intended image")
-    mounts = payload.get("mounts")
+    _validate_mounts(payload.get("mounts"))
+
+
+def _validate_mounts(mounts):
     if not isinstance(mounts, list):
         raise ReceiptRefused("Guarded update needs explicit mounts")
     for mount in mounts:
-        if (not isinstance(mount, dict)
-                or set(mount) != {"source", "destination", "is_absolute_path"}
-                or type(mount["is_absolute_path"]) is not bool
-                or any(not isinstance(mount[key], str) or not mount[key]
-                       for key in ("source", "destination"))):
+        if (
+            not isinstance(mount, dict)
+            or set(mount) != {"source", "destination", "is_absolute_path"}
+            or type(mount["is_absolute_path"]) is not bool
+            or any(not isinstance(mount[key], str) or not mount[key] for key in ("source", "destination"))
+        ):
             raise ReceiptRefused("Guarded update mount specification is invalid")
     if len({mount["destination"] for mount in mounts}) != len(mounts):
         raise ReceiptRefused("Guarded update has duplicate mount destinations")
@@ -76,8 +95,10 @@ def sha256_stream(stream):
 
 def site_digests(directory, tables):
     site = Path(directory)
-    return {name: file_digest(site / name) for name in
-            ["previous_tables.json", *(f".migrate/{table}.sql.gz" for table in sorted(tables))]}
+    return {
+        name: file_digest(site / name)
+        for name in ["previous_tables.json", *(f".migrate/{table}.sql.gz" for table in sorted(tables))]
+    }
 
 
 class ReceiptStore:

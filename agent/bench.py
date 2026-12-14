@@ -25,10 +25,10 @@ import requests
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
+from agent.inplace_receipt import ReceiptRefused, ReceiptStore, site_digests
 from agent.inplace_recovery import baseline_path
 from agent.inplace_recovery import start as start_recovery_baseline
 from agent.inplace_recovery import validate as validate_recovery_baseline
-from agent.inplace_receipt import ReceiptRefused, ReceiptStore, site_digests
 from agent.job import job, step
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
@@ -1109,28 +1109,15 @@ class Bench(Base):
 
         def inspect(args):
             result = subprocess.run(
-                ["docker", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+                ["docker", *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=True,
             )
             return json.loads(result.stdout)
 
         mount_rows = inspect(["inspect", "--format", "{{json .Mounts}}", self.name])
-        actual = {row["Destination"]: row for row in mount_rows}
-        base = "/home/frappe/frappe-bench"
-        standard = {os.path.join(base, key) for key in ("sites", "logs", "config")}
-        configured = set()
-        for mount in request["mounts"]:
-            source = mount["source"]
-            destination = mount["destination"]
-            if not mount["is_absolute_path"]:
-                source = os.path.join(self.server.benches_directory, source)
-                destination = os.path.join(base, destination)
-            configured.add(destination)
-            mounted = actual.get(destination)
-            if (not mounted or mounted["Type"] != "bind" or mounted["Source"] != source
-                    or not mounted["RW"] or not os.path.exists(source)):
-                raise ReceiptRefused("A documented bench mount does not match the running container")
-        if configured & standard or set(actual) != standard | configured:
-            raise ReceiptRefused("Bench mount inventory differs from the guarded request")
+        self._verify_guarded_mounts(request["mounts"], mount_rows)
         if not inspect(["inspect", "--format", "{{json .State.Running}}", self.name]):
             raise ReceiptRefused("Guarded update requires the previous container to be running")
         image_id = inspect(["inspect", "--format", "{{json .Image}}", self.name])
@@ -1138,6 +1125,30 @@ class Bench(Base):
         if image_id != local_id:
             raise ReceiptRefused("Guarded update previous image does not match the running image")
         return {"image_id": image_id, "mounts": mount_rows}
+
+    def _verify_guarded_mounts(self, mounts, mount_rows):
+        actual = {row["Destination"]: row for row in mount_rows}
+        base = "/home/frappe/frappe-bench"
+        standard = {os.path.join(base, key) for key in ("sites", "logs", "config")}
+        configured = set()
+        for mount in mounts:
+            source = mount["source"]
+            destination = mount["destination"]
+            if not mount["is_absolute_path"]:
+                source = os.path.join(self.server.benches_directory, source)
+                destination = os.path.join(base, destination)
+            configured.add(destination)
+            mounted = actual.get(destination)
+            if (
+                not mounted
+                or mounted["Type"] != "bind"
+                or mounted["Source"] != source
+                or not mounted["RW"]
+                or not os.path.exists(source)
+            ):
+                raise ReceiptRefused("A documented bench mount does not match the running container")
+        if configured & standard or set(actual) != standard | configured:
+            raise ReceiptRefused("Bench mount inventory differs from the guarded request")
 
     @job("Update Bench In Place")
     def update_inplace_guarded(self, request, apps):
@@ -1204,29 +1215,23 @@ class Bench(Base):
         app_path = os.path.join("apps", app["app"])
         exec = partial(self.docker_execute, subdir=app_path)
 
-        self.set_git_remote(app["app"], app["url"], remote)
-
-        app_path: str = os.path.join("apps", app["app"])
         new_hash: str = app["hash"]
         old_hash: str = exec("git rev-parse HEAD")["output"]
-
         if old_hash == new_hash:
-            # Remove remote, url might be private
-            exec(f"git remote remove {remote}")
             return []
 
-        # Fetch new hash and get changed files
-        exec(f"git fetch --depth 1 {remote} {new_hash}")
-        diff: str = exec(f"git diff --name-only {old_hash} {new_hash}")["output"]
+        if exec("git status --porcelain --untracked-files=normal")["output"]:
+            raise ReceiptRefused("Guarded update would overwrite local app changes")
 
-        # Ensure repo is not dirty and checkout next_hash
-        exec(f"git reset --hard {old_hash}")
-        exec("git clean -fd")
-        exec(f"git checkout {new_hash}")
+        self.set_git_remote(app["app"], app["url"], remote)
+        try:
+            exec(f"git fetch --depth 1 {remote} {new_hash}")
+            diff = exec(f"git diff --name-only {old_hash} {new_hash}")["output"]
+            exec(f"git checkout --no-overwrite-ignore {new_hash}")
+        finally:
+            exec(f"git remote remove {remote}")
 
-        # Remove remote, url might be private
-        exec(f"git remote remove {remote}")
-        return [s for s in diff.split("\n") if s]
+        return diff.splitlines()
 
     def set_git_remote(
         self,
@@ -1303,11 +1308,7 @@ class Bench(Base):
         skip_failing_patches: bool = False,
     ):
         site._enable_maintenance_mode()
-        res = site._migrate(
-            skip_search_index,
-            skip_failing_patches,
-        )
-        return res
+        return site._migrate(skip_search_index, skip_failing_patches)
 
     @step("Commit Container Changes")
     def commit_container_changes(self, image: str):
@@ -1323,9 +1324,12 @@ class Bench(Base):
     @job("Guarded Recovery Evidence")
     def guarded_recovery_handoff(self, request):
         ledger = ReceiptStore(self.directory)
-        return ledger.handoff(request, lambda names: self.validate_inplace_baselines(
-            [self.sites[name] for name in names], request["update_id"]
-        ))
+        return ledger.handoff(
+            request,
+            lambda names: self.validate_inplace_baselines(
+                [self.sites[name] for name in names], request["update_id"]
+            ),
+        )
 
     @step("Validate In Place Recovery Baseline")
     def validate_inplace_baselines(self, sites: list[Site], update_id: str):

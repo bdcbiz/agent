@@ -1284,11 +1284,7 @@ class Server(Base):
 
         rendered = template.render(**context)
         output_directory = os.path.dirname(outfile) or "."
-        output_mode = (
-            os.stat(outfile).st_mode & 0o777
-            if os.path.exists(outfile)
-            else 0o644
-        )
+        output_mode = os.stat(outfile).st_mode & 0o777 if os.path.exists(outfile) else 0o644
         temporary_path = None
         try:
             with tempfile.NamedTemporaryFile(

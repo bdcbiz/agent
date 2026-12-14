@@ -24,6 +24,7 @@ from agent.database_physical_backup import DatabasePhysicalBackup
 from agent.database_physical_restore import DatabasePhysicalRestore
 from agent.database_server import DatabaseServer
 from agent.exceptions import BenchNotExistsException, SiteNotExistsException
+from agent.inplace_receipt import ReceiptRefused, validate_request
 from agent.job import Job as AgentJob
 from agent.job import JobModel, connection
 from agent.minio import Minio
@@ -32,7 +33,6 @@ from agent.nginx_reload_manager import NginxReloadManager
 from agent.nginx_reload_manager import ReloadStatus as NginxReloadStatus
 from agent.proxy import Proxy
 from agent.proxysql import ProxySQL
-from agent.inplace_receipt import ReceiptRefused, validate_request
 from agent.server import Server
 from agent.snapshot_recovery import SnapshotRecovery
 from agent.ssh import SSHProxy

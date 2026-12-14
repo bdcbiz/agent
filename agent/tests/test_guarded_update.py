@@ -1,0 +1,355 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from agent.bench import Bench
+from agent.inplace_receipt import ReceiptRefused
+
+
+class GuardedCheckoutTests(unittest.TestCase):
+    def test_checkout_preserves_local_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            tracked = repo / "tracked.txt"
+            tracked.write_text("original")
+            git("add", "tracked.txt")
+            git("commit", "-qm", "original")
+            previous = git("rev-parse", "HEAD")
+            tracked.write_text("candidate")
+            git("commit", "-qam", "candidate")
+            candidate = git("rev-parse", "HEAD")
+            git("checkout", "-q", previous)
+
+            bench = Mock(spec=Bench)
+            bench.docker_execute.side_effect = lambda command, **_: {"output": git(*command.split()[1:])}
+            tracked.write_text("local tracked edit")
+            untracked = repo / "local.txt"
+            untracked.write_text("local untracked file")
+            app = {"app": "fixture", "hash": candidate, "url": str(repo)}
+
+            with self.assertRaisesRegex(ReceiptRefused, "local app changes"):
+                Bench._pull_app_change(bench, app)
+
+            bench.set_git_remote.assert_not_called()
+            self.assertEqual(previous, git("rev-parse", "HEAD"))
+            self.assertEqual("local tracked edit", tracked.read_text())
+            self.assertEqual("local untracked file", untracked.read_text())
+
+
+class GuardedStepTests(unittest.TestCase):
+    def test_nested_step_restores_the_parent_record(self):
+        from unittest.mock import patch
+
+        from agent.job import step
+
+        class Fixture:
+            step_record = None
+            job_record = Mock()
+
+            @step("Parent")
+            def parent(self):
+                self.child()
+                return "complete"
+
+            @step("Child")
+            def child(self):
+                return "ready"
+
+        parent, child = Mock(), Mock()
+        fixture = Fixture()
+        with patch("agent.job.Step", side_effect=[parent, child]):
+            self.assertEqual("complete", fixture.parent())
+
+        parent.start.assert_called_once_with("Parent", fixture.job_record.model.id)
+        child.start.assert_called_once_with("Child", fixture.job_record.model.id)
+        parent.success.assert_called_once_with("complete")
+        child.success.assert_called_once_with("ready")
+        self.assertIsNone(fixture.step_record)
+
+
+class GuardedReceiptLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        import time
+        import uuid
+
+        from agent.inplace_receipt import ReceiptStore
+
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.store = ReceiptStore(self.scratch.name)
+        self.request = {
+            "version": 3,
+            "update_id": uuid.uuid4().hex,
+            "issued_at": int(time.time()),
+            "sites": ["a.invalid", "b.invalid"],
+            "previous_image": "image-old",
+            "image": "image-new",
+            "mounts": [],
+        }
+        self.original = {"a.invalid": False, "b.invalid": True}
+
+    def test_success_keeps_reservation_until_verified_release(self):
+        from agent.inplace_receipt import hold_competing_benches
+
+        transaction = self.store.update(self.request, lambda: {"maintenance": self.original})
+
+        def competing():
+            return hold_competing_benches([self.scratch.name])
+
+        locked = self.assertRaisesRegex(ReceiptRefused, "holds the lock")
+        with transaction, locked, competing():
+            self.fail("Concurrent writer ran")
+        reserved = self.assertRaisesRegex(ReceiptRefused, "requires reconciliation")
+        with reserved, competing():
+            self.fail("Awaiting verification did not retain ownership")
+
+        maintenance = dict.fromkeys(self.original, True)
+        release = Mock(side_effect=lambda original: maintenance.update(original))
+
+        def verify(record):
+            return maintenance.copy()
+
+        for _ in range(2):
+            self.assertEqual(
+                self.store.finalize(self.request, verify, release),
+                {
+                    "outcome": "released",
+                    "maintenance": self.original,
+                },
+            )
+        release.assert_called_once_with(self.original)
+        with hold_competing_benches([self.scratch.name]):
+            self.assertEqual(maintenance, self.original)
+
+    def test_refusal_observes_maintenance_without_releasing(self):
+        release = Mock()
+        evidence = self.store.finalize(self.request, lambda record: self.original, release)
+        self.assertEqual(evidence, {"outcome": "refused", "maintenance": self.original})
+        release.assert_not_called()
+
+    def test_lost_handoff_reply_and_expiry_preserve_verified_evidence(self):
+        from unittest.mock import patch
+
+        files = {site: {"database.sql.gz": "digest"} for site in self.request["sites"]}
+        fault = self.assertRaisesRegex(RuntimeError, "migration fault")
+        with fault, self.store.update(self.request, dict) as record:
+            self.store.seal(record, files)
+            raise RuntimeError("migration fault")
+        with patch("agent.inplace_receipt.time.time", return_value=self.request["issued_at"] + 20000):
+            first = self.store.handoff(self.request, lambda sites: files)
+            self.assertEqual(first, self.store.handoff(self.request, lambda sites: files))
+            with self.assertRaisesRegex(ReceiptRefused, "digests changed"):
+                self.store.handoff(self.request, lambda sites: {})
+
+    def test_worker_exit_keeps_started_record_reserved(self):
+        with self.assertRaises(SystemExit), self.store.update(self.request, dict):
+            raise SystemExit(1)
+        with self.assertRaisesRegex(ReceiptRefused, "reconciliation"):
+            self.store.ensure_unreserved()
+        with self.assertRaisesRegex(ReceiptRefused, "no successful release"):
+            self.store.finalize(self.request, Mock(), Mock())
+
+
+class GuardedWriteReservationTests(unittest.TestCase):
+    def test_server_scope_and_direct_sql_wait_for_verified_release(self):
+        from types import SimpleNamespace
+
+        from agent.inplace_receipt import hold_server_scope
+        from agent.server import Server
+        from agent.site import Site
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "benches"
+            bench_directory = root / "test-bench"
+            bench_directory.mkdir(parents=True)
+            server = object.__new__(Server)
+            server.directory = directory
+            server.benches_directory = str(root)
+            server.config_file = str(Path(directory) / "config.json")
+            Path(server.config_file).write_text('{"benches_directory": "' + str(root) + '"}')
+            bench = SimpleNamespace(directory=str(bench_directory), server=server)
+            site = SimpleNamespace(bench=bench, _run_sql_query=Mock())
+            from agent.inplace_receipt import ReceiptStore, hold_server_writes
+
+            fixture = GuardedReceiptLifecycleTests()
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            ledger = ReceiptStore(bench.directory)
+            with hold_server_scope(server), ledger.update(
+                fixture.request, lambda: {"maintenance": fixture.original}
+            ), self.assertRaises(ReceiptRefused), hold_server_writes(server):
+                self.fail("Global writer entered an active guarded update")
+            with self.assertRaises(ReceiptRefused), hold_server_writes(server):
+                self.fail("Global writer entered before verification")
+            for commit in (False, True):
+                with self.assertRaises(ReceiptRefused):
+                    Site.run_sql_query(site, "CREATE TABLE test (id int)", commit)
+            site._run_sql_query.assert_not_called()
+            ledger.finalize(fixture.request, lambda _: fixture.original, lambda _: None)
+            with hold_server_writes(server), self.assertRaises(ReceiptRefused):
+                Site.run_sql_query(site, "select 1")
+            Site.run_sql_query(site, "select 1")
+            site._run_sql_query.assert_called_once_with("select 1", False, False)
+
+
+class GuardedStandardMountTests(unittest.TestCase):
+    def test_standard_sites_bind_must_match_host_state(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            bench = Mock(spec=Bench)
+            bench._verify_guarded_binds.side_effect = Bench._verify_guarded_binds
+            bench._reject_nested_site_mounts.side_effect = Bench._reject_nested_site_mounts
+            bench._guarded_mount_sources.side_effect = lambda mounts: Bench._guarded_mount_sources(
+                bench, mounts
+            )
+            mounts = []
+            for name in ("sites", "logs", "config"):
+                source = Path(directory) / name
+                source.mkdir()
+                setattr(bench, name + "_directory", str(source))
+                mounts.append(
+                    {
+                        "Destination": "/home/frappe/frappe-bench/" + name,
+                        "Type": "bind",
+                        "Source": str(source),
+                        "RW": True,
+                    }
+                )
+            with patch("agent.bench.subprocess.run", return_value=Mock(returncode=0)) as probe:
+                Bench._verify_guarded_mounts(bench, [], mounts, "fixture")
+                self.assertEqual(3, probe.call_count)
+                for invalid in ({"Source": directory}, {"Type": "volume"}, {"RW": False}):
+                    with self.subTest(invalid=invalid), self.assertRaises(ReceiptRefused):
+                        Bench._verify_guarded_mounts(
+                            bench, [], [{**mounts[0], **invalid}, *mounts[1:]], "fixture"
+                        )
+                with self.assertRaises(ReceiptRefused):
+                    Bench._verify_guarded_mounts(bench, [], [*mounts, mounts[0]], "fixture")
+                self.assertEqual(3, probe.call_count)
+
+    def test_nested_sites_mount_is_refused_during_preflight_and_refusal_verification(self):
+        from agent.bench import CONTAINER_SITES
+
+        bench = Mock(spec=Bench)
+        bench.name = "fixture"
+        bench.sites_directory = "/fixture/sites"
+        bench._reject_nested_site_mounts.side_effect = Bench._reject_nested_site_mounts
+        for relative in ("a.test", "a.test/site_config.json", "../sites//a.test", "common_site_config.json"):
+            destination = f"{CONTAINER_SITES}/{relative}"
+            primary = {"Destination": CONTAINER_SITES}
+            nested = {"Destination": destination}
+            bench._guarded_mount_sources.return_value = {
+                CONTAINER_SITES: bench.sites_directory,
+                destination: "/fixture/shadow",
+            }
+            inspected = Mock(returncode=0, stdout=f'true "fixture" {json.dumps([primary, nested])}')
+            with self.subTest(destination=destination):
+                with self.assertRaisesRegex(ReceiptRefused, "nested mount"):
+                    Bench._verify_guarded_mounts(bench, [], [primary, nested], "fixture")
+                refused = self.assertRaisesRegex(ReceiptRefused, "nested mount")
+                with patch("agent.bench.subprocess.run", return_value=inspected), refused:
+                    Bench.guarded_site_state(bench, ["a.test"])
+        bench._verify_guarded_binds.assert_not_called()
+        bench._guarded_maintenance.assert_not_called()
+
+    def test_maintenance_is_read_in_container_with_site_override(self):
+        bench = Mock(spec=Bench)
+        bench.sites = {"a.test": None, "b.test": None}
+        python_run = subprocess.run
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "common_site_config.json").write_text('{"maintenance_mode": 1}')
+            for name, content in (("a.test", '{"maintenance_mode": 0}'), ("b.test", "{}")):
+                (root / name).mkdir()
+                (root / name / "site_config.json").write_text(content)
+
+            (root / "frappe.py").write_text(
+                """
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+class Config(dict):
+    __getattr__ = dict.__getitem__
+
+def init(name, sites_path):
+    global conf
+    conf = Config(json.loads(Path("common_site_config.json").read_bytes()))
+    conf.update(json.loads(Path(name, "site_config.json").read_bytes()))
+    if os.environ.get("FIXTURE_DB_HOST"):
+        conf["db_host"] = os.environ["FIXTURE_DB_HOST"]
+
+def destroy():
+    pass
+
+def connect():
+    pass
+
+db = SimpleNamespace(sql=lambda query: [("fixture", "fixture-db", 3306, 1)])
+"""
+            )
+            environment = {}
+
+            def run_in_fixture(command, **options):
+                self.assertEqual(command[:6], ["docker", "exec", "-i", "--user", "frappe", "--workdir"])
+                return python_run([sys.executable, *command[9:]], cwd=root, env=environment, **options)
+
+            with patch("agent.bench.subprocess.run", side_effect=run_in_fixture):
+                self.assertEqual(
+                    Bench._guarded_maintenance(bench, ["a.test", "b.test"], "fixture"),
+                    {"a.test": False, "b.test": True},
+                )
+                sites = [Mock(name=name) for name in bench.sites]
+                for name, site in zip(bench.sites, sites):
+                    site.name = name
+                    site.inplace_database_target.return_value = (
+                        ["fixture-db", 3306, "fixture"],
+                        ["fixture", "fixture-db", "3306", "1"],
+                    )
+                (root / "common_site_config.json").write_text(
+                    '{"maintenance_mode": 1, "db_host": "fixture-db", "db_name": "fixture"}'
+                )
+                self.assertEqual(
+                    Bench._guarded_maintenance(
+                        bench, list(bench.sites), "fixture", Bench._guarded_backup_targets(sites)
+                    ),
+                    {"a.test": False, "b.test": True},
+                )
+                environment["FIXTURE_DB_HOST"] = "different-db"
+                with self.assertRaisesRegex(ReceiptRefused, "backup target"):
+                    Bench._guarded_maintenance(
+                        bench, list(bench.sites), "fixture", Bench._guarded_backup_targets(sites)
+                    )
+                environment.clear()
+                sites[0].inplace_database_target.return_value[1][-1] = "2"
+                with self.assertRaisesRegex(ReceiptRefused, "backup target"):
+                    Bench._guarded_maintenance(
+                        bench, list(bench.sites), "fixture", Bench._guarded_backup_targets(sites)
+                    )
+
+
+class GuardedConfigEndpointTests(unittest.TestCase):
+    def test_generic_config_endpoint_leaves_root_to_reserved_operation(self):
+        from agent.web import application
+
+        server = Mock()
+        with patch.dict(application.config, {"DEBUG": True}), patch("agent.web.Server", return_value=server):
+            client = application.test_client()
+            response = client.post("/server/update-config", json={"benches_directory": "/new/root"})
+            self.assertEqual(response.status_code, 409)
+            server.update_config.assert_not_called()
+            self.assertEqual(client.post("/server/update-config", json={"workers": 4}).status_code, 200)
+            server.update_config.assert_called_once_with({"workers": 4})

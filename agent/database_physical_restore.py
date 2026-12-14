@@ -70,27 +70,7 @@ class DatabasePhysicalRestore(DatabaseServer):
 
     @job("Physical Restore Database")
     def create_restore_job(self):
-        from filewarmer import FWUP
-
-        self.fwup = FWUP()
-        self.validate_backup_files()
-        self.validate_connection_to_target_db()
-        self.warmup_myisam_files()
-        self.check_and_fix_myisam_table_files()
-        self.warmup_innodb_files()
-        self.collect_innodb_fts_index_metadata()
-        # https://mariadb.com/kb/en/innodb-file-per-table-tablespaces/#importing-transportable-tablespaces-for-non-partitioned-tables
-        self.prepare_target_db_for_restore()
-        self.create_tables_from_table_schema()
-        self.sync_fts_indexes_prefix_length()
-        self.discard_innodb_tablespaces_from_target_db()
-        self.perform_innodb_file_operations()
-        self.import_tablespaces_in_target_db()
-        self.hold_write_lock_on_myisam_tables()
-        self.perform_myisam_file_operations()
-        self.unlock_all_tables()
-        self._close_db_connections()
-        self.perform_post_restoration_validation_and_fixes()
+        raise RuntimeError("Legacy physical overwrite is disabled. Restore to a fresh destination.")
 
     @step("Validate Backup Files")
     def validate_backup_files(self):  # noqa: C901

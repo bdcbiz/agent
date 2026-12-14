@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import string
+import subprocess
 import tempfile
 import traceback
 from contextlib import suppress
@@ -14,6 +15,7 @@ from functools import partial
 from glob import glob
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path, PurePath
+from posixpath import normpath
 from random import choices
 from textwrap import indent
 from typing import TYPE_CHECKING, TypedDict
@@ -24,9 +26,22 @@ import requests
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
+from agent.inplace_receipt import (
+    ReceiptRefused,
+    ReceiptStore,
+    hold_server_scope,
+    site_digests,
+    verify_bench_root,
+)
+from agent.inplace_recovery import baseline_path
+from agent.inplace_recovery import start as start_recovery_baseline
+from agent.inplace_recovery import validate as validate_recovery_baseline
 from agent.job import job, step
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
+
+CONTAINER_BENCH = "/home/frappe/frappe-bench"
+CONTAINER_SITES = f"{CONTAINER_BENCH}/sites"
 
 if TYPE_CHECKING:
     from agent.server import Server
@@ -189,7 +204,8 @@ class Bench(Base):
             workdir = os.path.join(workdir, subdir)
 
         if self.bench_config.get("single_container"):
-            command = f"docker exec {as_root} -w {workdir} {interactive} {self.name} {command}"
+            container = getattr(self, "_guarded_container_id", self.name)
+            command = f"docker exec {as_root} -w {workdir} {interactive} {container} {command}"
         else:
             service = f"{self.name}_worker_default"
             task = self.execute(f"docker service ps -f desired-state=Running -q --no-trunc {service}")[
@@ -213,7 +229,7 @@ class Bench(Base):
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
 
-    @job("Create User", priority="high")
+    @job("Create User", priority="high", write_scope="bench")
     def create_user(
         self,
         site: str,
@@ -225,12 +241,12 @@ class Bench(Base):
         _site = Site(site, self)
         _site.create_user(email, first_name, last_name, password)
 
-    @job("Complete Setup Wizard")
+    @job("Complete Setup Wizard", write_scope="bench")
     def complete_setup_wizard(self, site: str, data: dict):
         _site = Site(site, self)
         return _site.complete_setup_wizard(data)
 
-    @job("Rename Site", priority="high")
+    @job("Rename Site", priority="high", write_scope="bench")
     def rename_site_job(
         self,
         site: str,
@@ -374,7 +390,7 @@ class Bench(Base):
 
         return status
 
-    @job("New Site", priority="high")
+    @job("New Site", priority="high", write_scope="bench")
     def new_site(
         self,
         name,
@@ -399,7 +415,7 @@ class Bench(Base):
         self.setup_nginx()
         self.server.reload_nginx()
 
-    @job("New Site from Backup", priority="high")
+    @job("New Site from Backup", priority="high", write_scope="bench")
     def new_site_from_backup(
         self,
         name,
@@ -474,7 +490,7 @@ class Bench(Base):
     def delete_downloaded_files(self, backup_files_directory):
         shutil.rmtree(backup_files_directory)
 
-    @job("Archive Site")
+    @job("Archive Site", write_scope="bench")
     def archive_site(
         self,
         name,
@@ -535,6 +551,17 @@ class Bench(Base):
 
     def generate_nginx_config(self, ignore_missing_site_configs=False):
         sites = list(self.valid_sites.values())
+        configured_site_directories = [
+            entry.name
+            for entry in os.scandir(self.sites_directory)
+            if entry.is_dir() and os.path.isfile(os.path.join(entry.path, "site_config.json"))
+        ]
+        if configured_site_directories and not sites:
+            raise RuntimeError(
+                "Refusing to replace nginx.conf with no server blocks: "
+                "site discovery returned no valid sites while site_config.json "
+                "exists for " + ", ".join(sorted(configured_site_directories))
+            )
         while True:
             try:
                 domains = _get_domains(sites)
@@ -586,7 +613,7 @@ class Bench(Base):
             else:
                 raise
 
-    @job("Bench Restart")
+    @job("Bench Restart", write_scope="bench")
     def restart_job(self, web_only=False):
         return self.restart(web_only=web_only)
 
@@ -594,7 +621,7 @@ class Bench(Base):
     def restart(self, web_only=False):
         return self.docker_execute(f"bench restart {'--web' if web_only else ''}")
 
-    @job("Rebuild Bench Assets")
+    @job("Rebuild Bench Assets", write_scope="bench")
     def rebuild_job(self):
         return self.rebuild()
 
@@ -688,7 +715,7 @@ class Bench(Base):
 
         return requires_deploy
 
-    @job("Update Bench Configuration", priority="high")
+    @job("Update Bench Configuration", priority="high", write_scope="bench")
     def update_config_job(self, common_site_config, bench_config):
         old_config = self.bench_config
         requires_update = self.update_config(common_site_config, bench_config)
@@ -752,7 +779,7 @@ class Bench(Base):
         docker_compose = os.path.join(self.directory, "docker-compose.yml")
         self.server._render_template("bench/docker-compose.yml.jinja2", config, docker_compose)
 
-    @job("Setup Code Server")
+    @job("Setup Code Server", write_scope="bench")
     def setup_code_server(self, name, password):
         self.create_code_server_config(name)
         self._start_code_server(password, setup=True)
@@ -783,15 +810,15 @@ class Bench(Base):
     def _stop_code_server(self):
         self.docker_execute("supervisorctl stop code-server:")
 
-    @job("Start Code Server")
+    @job("Start Code Server", write_scope="bench")
     def start_code_server(self, password):
         self._start_code_server(password)
 
-    @job("Stop Code Server")
+    @job("Stop Code Server", write_scope="bench")
     def stop_code_server(self):
         self._stop_code_server()
 
-    @job("Archive Code Server")
+    @job("Archive Code Server", write_scope="bench")
     def archive_code_server(self):
         if os.path.exists(self.directory):
             self.remove_code_server()
@@ -894,7 +921,7 @@ class Bench(Base):
     def _start(self):
         return self.execute(f"docker start {self.name}")
 
-    @job("Force Update Bench Limits")
+    @job("Force Update Bench Limits", write_scope="bench")
     def force_update_limits(self, memory_high, memory_max, memory_swap, vcpu):
         self._stop()
         self._update_runtime_limits(memory_high, memory_max, memory_swap, vcpu)
@@ -1019,7 +1046,7 @@ class Bench(Base):
             os.rename(self.bench_config_file + ".bak", self.bench_config_file)
             raise e
 
-    @job("Patch App")
+    @job("Patch App", write_scope="bench")
     def patch_app(
         self,
         app: str,
@@ -1068,7 +1095,7 @@ class Bench(Base):
         app_path = os.path.join("apps", app)
         self.docker_execute(command, subdir=app_path)
 
-    @job("Call Bench Supervisorctl")
+    @job("Call Bench Supervisorctl", write_scope="bench")
     def call_supervisorctl(self, command: str, programs: list[str]):
         self.run_supervisorctl_command(command, programs)
 
@@ -1079,33 +1106,357 @@ class Bench(Base):
             target = " ".join(programs)
         self.docker_execute(f"supervisorctl {command} {target}")
 
+    @job("Update Bench In Place", write_scope="bench")
+    def update_inplace(self, sites, image, apps, update_id=None):
+        raise ReceiptRefused("Legacy in-place update is disabled")
+
+    def _guarded_runtime(self, request):
+        if not self.bench_config.get("single_container"):
+            raise ReceiptRefused("Guarded in-place update requires a single container")
+        if set(request["sites"]) != set(self.sites):
+            raise ReceiptRefused("Guarded update does not name every site on the bench")
+        if request["previous_image"] != self.bench_config["docker_image"]:
+            raise ReceiptRefused("Guarded update previous image differs from bench configuration")
+
+        def inspect(args):
+            result = subprocess.run(
+                ["docker", *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            return json.loads(result.stdout)
+
+        container_id, image_id, running, mount_rows = inspect(
+            [
+                "container",
+                "inspect",
+                "--format",
+                "[{{json .Id}},{{json .Image}},{{json .State.Running}},{{json .Mounts}}]",
+                self.name,
+            ]
+        )
+        self._verify_guarded_mounts(request["mounts"], mount_rows, container_id)
+        if not running:
+            raise ReceiptRefused("Guarded update requires the previous container to be running")
+        local_id = inspect(["image", "inspect", "--format", "{{json .Id}}", request["previous_image"]])
+        verified_commit = {
+            "container_id": container_id,
+            "startup_image_id": image_id,
+            "committed_image_id": local_id,
+        }
+        if image_id != local_id and self.bench_config.get("guarded_inplace_commit") != verified_commit:
+            raise ReceiptRefused("Guarded update previous image does not match the running image")
+        return {
+            "image_id": local_id,
+            "container_id": container_id,
+            "mounts": mount_rows,
+            "maintenance": self._guarded_maintenance(request["sites"], container_id),
+        }
+
+    def _guarded_mount_sources(self, mounts):
+        base = CONTAINER_BENCH
+        expected = {
+            os.path.join(base, "sites"): self.sites_directory,
+            os.path.join(base, "logs"): self.logs_directory,
+            os.path.join(base, "config"): self.config_directory,
+        }
+        for mount in mounts:
+            source = mount["source"]
+            destination = mount["destination"]
+            if not mount["is_absolute_path"]:
+                source = os.path.join(self.server.benches_directory, source)
+                destination = os.path.join(base, destination)
+            if destination in expected:
+                raise ReceiptRefused("The guarded mount request contains an existing destination")
+            expected[destination] = source
+        return expected
+
+    @staticmethod
+    def _reject_nested_site_mounts(destinations):
+        for destination in destinations:
+            normalized = normpath("/" + destination.lstrip("/"))
+            if normalized.startswith(f"{CONTAINER_SITES}/") or (
+                normalized == CONTAINER_SITES and destination != CONTAINER_SITES
+            ):
+                raise ReceiptRefused("A nested mount can shadow the guarded site configuration")
+
+    def _verify_guarded_mounts(self, mounts, mount_rows, container_id):
+        actual = {row["Destination"]: row for row in mount_rows}
+        if len(actual) != len(mount_rows):
+            raise ReceiptRefused("The container mount inventory contains duplicate destinations")
+        expected = self._guarded_mount_sources(mounts)
+        self._reject_nested_site_mounts(actual)
+        if set(actual) != set(expected):
+            raise ReceiptRefused("Bench mount inventory differs from the guarded request")
+        self._verify_guarded_binds(expected, actual, container_id)
+
+    @staticmethod
+    def _verify_guarded_binds(expected, actual, container_id):
+        for destination, source in expected.items():
+            mounted = actual[destination]
+            if (
+                mounted["Type"] != "bind"
+                or mounted["Source"] != os.path.abspath(source)
+                or mounted["RW"] is not True
+                or not os.path.exists(source)
+            ):
+                raise ReceiptRefused("A documented bench mount does not match the running container")
+            readable = subprocess.run(
+                [
+                    "docker",
+                    "exec",
+                    "--user",
+                    "frappe",
+                    container_id,
+                    "sh",
+                    "-c",
+                    'test -r "$1" && { test ! -d "$1" || test -x "$1"; }',
+                    "mount-check",
+                    destination,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if readable.returncode:
+                raise ReceiptRefused("A documented bench mount is unreadable to the application user")
+
+    @staticmethod
+    def _guarded_backup_targets(sites):
+        try:
+            return {site.name: site.inplace_database_target() for site in sites}
+        except (RuntimeError, ValueError, OSError) as error:
+            raise ReceiptRefused("Cannot verify the guarded backup database target") from error
+
+    def _guarded_maintenance(self, names, container_id, backup_targets=None):
+        if set(names) != set(self.sites):
+            raise ReceiptRefused("Guarded maintenance verification needs every site on the bench")
+        # Use the image's Frappe configuration loader, including extra_config and
+        # the environment of docker exec (also used by bench migrate).
+        script = """
+import json
+import sys
+from pathlib import Path
+
+import frappe
+
+def check_file(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a regular site config")
+
+check_file(Path("common_site_config.json"))
+targets = json.load(sys.stdin)
+states = {}
+for name in sys.argv[1:]:
+    site = Path(name)
+    if site.is_absolute() or site.name != name or name in (".", "..") or site.is_symlink():
+        raise ValueError("Expected an ordinary site directory")
+    check_file(site / "site_config.json")
+    try:
+        frappe.init(name, sites_path=".")
+        conf = frappe.conf
+        states[name] = bool(conf.get("maintenance_mode"))
+        if name in targets:
+            endpoint, identity = targets[name]
+            effective = [conf.get("db_host") or "localhost", int(conf.get("db_port") or 3306), conf.db_name]
+            if conf.get("db_type", "mariadb") != "mariadb" or conf.get("db_socket") or effective != endpoint:
+                raise ValueError("Different configured database target")
+            frappe.connect()
+            actual = frappe.db.sql("SELECT DATABASE(), @@hostname, @@port, @@server_id")[0]
+            if [str(value) for value in actual] != identity:
+                raise ValueError("Different database server")
+    finally:
+        frappe.destroy()
+print(json.dumps(states))
+"""
+        observed = subprocess.run(
+            [
+                "docker",
+                "exec",
+                "-i",
+                "--user",
+                "frappe",
+                "--workdir",
+                CONTAINER_SITES,
+                container_id,
+                f"{CONTAINER_BENCH}/env/bin/python",
+                "-c",
+                script,
+                *names,
+            ],
+            input=json.dumps(backup_targets or {}),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            states = json.loads(observed.stdout) if observed.returncode == 0 else None
+        except ValueError:
+            states = None
+        if (
+            not isinstance(states, dict)
+            or states.keys() != set(names)
+            or any(type(value) is not bool for value in states.values())
+        ):
+            raise ReceiptRefused(
+                "Could not verify effective maintenance or the backup target in the container"
+            )
+        return states
+
+    def _guarded_preflight(self, request, apps):
+        runtime = self._guarded_runtime(request)
+        self._guarded_container_id = runtime["container_id"]
+        changed = []
+        estimated_db_bytes = 0
+        for app in apps:
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", app["app"]) or not re.fullmatch(
+                r"[0-9a-f]{40}", app["hash"]
+            ):
+                raise ReceiptRefused("Invalid guarded application revision")
+            subdir = os.path.join("apps", app["app"])
+            current = self.docker_execute("git rev-parse HEAD", subdir=subdir)["output"]
+            if current == app["hash"]:
+                continue
+            if self.docker_execute("git status --porcelain --untracked-files=normal", subdir=subdir)[
+                "output"
+            ]:
+                raise ReceiptRefused("Guarded update would overwrite local app changes")
+            changed.append(app)
+        if changed:
+            backup_targets = self._guarded_backup_targets(self.sites.values())
+            self._guarded_maintenance(request["sites"], runtime["container_id"], backup_targets)
+            estimated_db_bytes = sum(site.inplace_snapshot_estimate() for site in self.sites.values())
+        if shutil.disk_usage(self.sites_directory).free < 2 * estimated_db_bytes:
+            raise ReceiptRefused("Insufficient space for a guarded baseline")
+        return runtime, changed
+
     @job("Update Bench In Place")
-    def update_inplace(
-        self,
-        sites: list[str],
-        image: str,
-        apps: list[BenchUpdateApp],
-    ):
-        if not (diff_dict := self.pull_app_changes(apps).get("diff")):
+    def update_inplace_guarded(self, request, apps):
+        entered = False
+
+        def preflight():
+            runtime, changed = self._guarded_preflight(request, apps)
+            return {**runtime, "changed_apps": [app["app"] for app in changed]}
+
+        try:
+            with hold_server_scope(self.server):
+                verify_bench_root(self)
+                ledger = ReceiptStore(self.directory)
+                with ledger.update(request, preflight) as receipt:
+                    entered = True
+                    changed = set(receipt["runtime"]["changed_apps"])
+                    self._perform_guarded_update(
+                        request, [app for app in apps if app["app"] in changed], ledger, receipt
+                    )
+                    if not all(
+                        self._guarded_maintenance(
+                            request["sites"], receipt["runtime"]["container_id"]
+                        ).values()
+                    ):
+                        raise RuntimeError(
+                            "Site maintenance did not remain in force after the guarded update"
+                        )
+            return {"guarded_outcome": "awaiting_verification"}
+        except ReceiptRefused as error:
+            if entered:
+                raise
+            raise AgentException({"guarded_outcome": "refused", "output": str(error)}) from error
+        finally:
+            self.__dict__.pop("_guarded_container_id", None)
+
+    def guarded_site_state(self, names, verify_database=False):
+        inspected = subprocess.run(
+            [
+                "docker",
+                "container",
+                "inspect",
+                "--format",
+                "{{json .State.Running}} {{json .Id}} {{json .Mounts}}",
+                self.name,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if inspected.returncode:
+            raise ReceiptRefused("The previous container is unavailable for refusal verification")
+        running, container_id, mount_rows = inspected.stdout.split(" ", 2)
+        if running != "true":
+            raise ReceiptRefused("The previous container is unavailable for refusal verification")
+        mount_rows = json.loads(mount_rows)
+        self._reject_nested_site_mounts(row["Destination"] for row in mount_rows)
+        destination = CONTAINER_SITES
+        site_rows = [row for row in mount_rows if row["Destination"] == destination]
+        if len(site_rows) != 1:
+            raise ReceiptRefused("Cannot verify maintenance without the expected sites bind")
+        self._verify_guarded_binds(
+            {destination: self.sites_directory}, {destination: site_rows[0]}, json.loads(container_id)
+        )
+        backup_targets = self._guarded_backup_targets(self.sites.values()) if verify_database else None
+        return self._guarded_maintenance(names, json.loads(container_id), backup_targets)
+
+    def finalize_guarded_update(self, request):
+        def verify_runtime(record):
+            if record is None:
+                return self.guarded_site_state(request["sites"])
+            expected_image = self.bench_config["docker_image"]
+            if record and expected_image not in (request["previous_image"], request["image"]):
+                raise ReceiptRefused("The guarded update image changed before verification")
+            runtime = self._guarded_runtime({**request, "previous_image": expected_image})
+            if record and runtime["container_id"] != record["runtime"]["container_id"]:
+                raise ReceiptRefused("The guarded update container changed before verification")
+            self._guarded_container_id = runtime["container_id"]
+            return runtime["maintenance"]
+
+        def restore(maintenance):
+            for name, was_in_maintenance in maintenance.items():
+                if not was_in_maintenance:
+                    self.sites[name]._disable_maintenance_mode()
+
+        try:
+            with hold_server_scope(self.server):
+                verify_bench_root(self)
+                return ReceiptStore(self.directory).finalize(request, verify_runtime, restore)
+        finally:
+            self.__dict__.pop("_guarded_container_id", None)
+
+    @step("Prepare In Place Recovery Baseline")
+    def prepare_inplace_baseline(self, sites, update_id):
+        for site in sites:
+            site._enable_maintenance_mode()
+        for site in sites:
+            site.wait_till_ready()
+        for site in sites:
+            baseline = start_recovery_baseline(site.directory, update_id)
+            site.backup_inplace_tables(baseline)
+        return self._inplace_baseline_digests(sites, update_id)
+
+    def _perform_guarded_update(self, request, apps, ledger, receipt):
+        sites = [self.sites[name] for name in request["sites"]]
+        if not apps:
+            for site in sites:
+                site._enable_maintenance_mode()
             return
 
+        container_id = receipt["runtime"]["container_id"]
+        backup_targets = self._guarded_backup_targets(sites)
+        self._guarded_maintenance(request["sites"], container_id, backup_targets)
+        baseline = self.prepare_inplace_baseline(sites, request["update_id"])
+        ledger.seal(receipt, baseline)
+        if self._guarded_backup_targets(sites) != backup_targets:
+            raise ReceiptRefused("The guarded backup database target changed during the snapshot")
+        diff_dict = self.pull_app_changes(apps)["diff"]
         should_run = get_should_run_update_phase(diff_dict)
-
         node = should_run["setup_requirements_node"]
         python = should_run["setup_requirements_python"]
         if node or python:
             self.setup_requirements(node, python)
-
         if should_run["migrate_sites"]:
-            self.migrate_sites(sites)
-
+            if not all(self._guarded_maintenance(request["sites"], container_id, backup_targets).values()):
+                raise ReceiptRefused("Guarded migration requires effective maintenance for every site")
+            self.migrate_sites(request["sites"])
         if should_run["rebuild_frontend"]:
             self.rebuild(apps=[app["app"] for app in apps], is_inplace=True)
-
-        # commit container changes
-        self.commit_container_changes(image)
-
-        # restart site
+        self.commit_container_changes(request["image"], receipt["runtime"]["container_id"])
         self.restart(web_only=False)
 
     @step("Pull App Changes")
@@ -1138,29 +1489,23 @@ class Bench(Base):
         app_path = os.path.join("apps", app["app"])
         exec = partial(self.docker_execute, subdir=app_path)
 
-        self.set_git_remote(app["app"], app["url"], remote)
-
-        app_path: str = os.path.join("apps", app["app"])
         new_hash: str = app["hash"]
         old_hash: str = exec("git rev-parse HEAD")["output"]
-
         if old_hash == new_hash:
-            # Remove remote, url might be private
-            exec(f"git remote remove {remote}")
             return []
 
-        # Fetch new hash and get changed files
-        exec(f"git fetch --depth 1 {remote} {new_hash}")
-        diff: str = exec(f"git diff --name-only {old_hash} {new_hash}")["output"]
+        if exec("git status --porcelain --untracked-files=normal")["output"]:
+            raise ReceiptRefused("Guarded update would overwrite local app changes")
 
-        # Ensure repo is not dirty and checkout next_hash
-        exec(f"git reset --hard {old_hash}")
-        exec("git clean -fd")
-        exec(f"git checkout {new_hash}")
+        self.set_git_remote(app["app"], app["url"], remote)
+        try:
+            exec(f"git fetch --depth 1 {remote} {new_hash}")
+            diff = exec(f"git diff --name-only {old_hash} {new_hash}")["output"]
+            exec(f"git checkout --no-overwrite-ignore {new_hash}")
+        finally:
+            exec(f"git remote remove {remote}")
 
-        # Remove remote, url might be private
-        exec(f"git remote remove {remote}")
-        return [s for s in diff.split("\n") if s]
+        return diff.splitlines()
 
     def set_git_remote(
         self,
@@ -1237,54 +1582,56 @@ class Bench(Base):
         skip_failing_patches: bool = False,
     ):
         site._enable_maintenance_mode()
-        res = site._migrate(
-            skip_search_index,
-            skip_failing_patches,
-        )
-        site._disable_maintenance_mode()
-        return res
+        return site._migrate(skip_search_index, skip_failing_patches)
 
     @step("Commit Container Changes")
-    def commit_container_changes(self, image: str):
-        container_id = self.execute(f'docker ps -aqf "name={self.name}"')["output"]
+    def commit_container_changes(self, image: str, expected_container_id: str):
+        identity = self.execute(
+            f"""docker container inspect --format '[{{{{json .Id}}}},{{{{json .Image}}}}]' {self.name}"""
+        )
+        container_id, startup_image_id = json.loads(identity["output"])
+        if container_id != expected_container_id:
+            raise ReceiptRefused("The guarded update container changed before commit")
         res = self.execute(f"docker commit {container_id} {image}")
-        self._update_config(bench_config={"docker_image": image})
+        self._update_config(
+            bench_config={
+                "docker_image": image,
+                "guarded_inplace_commit": {
+                    "container_id": container_id,
+                    "startup_image_id": startup_image_id,
+                    "committed_image_id": res["output"],
+                },
+            }
+        )
         return res
 
-    @job("Recover Update In Place")
-    def recover_update_inplace(
-        self,
-        site_names: list[str],
-        image: str,
-    ):
-        self._update_config(bench_config={"docker_image": image})
-        sites = [Site(name, self) for name in site_names]
+    @job("Recover Update In Place", write_scope="bench")
+    def recover_update_inplace(self, site_names, image, update_id=None):
+        raise ReceiptRefused("Legacy in-place recovery is disabled")
 
-        # Enable maintenance mode on sites if possible
-        self.enable_maintenance_mode(sites)
+    @job("Guarded Recovery Evidence")
+    def guarded_recovery_handoff(self, request):
+        with hold_server_scope(self.server):
+            verify_bench_root(self)
+            return ReceiptStore(self.directory).handoff(
+                request,
+                lambda names: self.validate_inplace_baselines(
+                    [self.sites[name] for name in names], request["update_id"]
+                ),
+            )
 
-        """
-        Will stop and remove failed inplace updated container and
-        start last running container pointed to by image.
-        """
-        self.deploy()
+    @step("Validate In Place Recovery Baseline")
+    def validate_inplace_baselines(self, sites: list[Site], update_id: str):
+        if {site.name for site in sites} != set(self.sites):
+            raise ReceiptRefused("Recovery evidence requires the original complete site set")
+        return self._inplace_baseline_digests(sites, update_id)
 
-        self.setup_nginx()
-        self.recover_sites(sites)
-
-    @step("Enable Maintenance Mode")
-    def enable_maintenance_mode(self, sites: list[Site]):
+    def _inplace_baseline_digests(self, sites: list[Site], update_id: str):
+        evidence = {}
         for site in sites:
-            with suppress(Exception):
-                site._enable_maintenance_mode()
-
-    @step("Recover Sites")
-    def recover_sites(self, sites: list[Site]):
-        for site in sites:
-            site._restore_touched_tables()
-            with suppress(Exception):
-                site.generate_theme_files()
-            site._disable_maintenance_mode()
+            tables = validate_recovery_baseline(site.directory, update_id, verify_payload=True)
+            evidence[site.name] = site_digests(baseline_path(site.directory, update_id), tables)
+        return evidence
 
 
 def get_should_run_update_phase(

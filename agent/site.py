@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import requests
 
 from agent.base import AgentException, Base
 from agent.database import Database
+from agent.inplace_receipt import hold_bench_write
 from agent.job import job, step
 from agent.utils import b2mb, compute_file_hash, db_client_cli, db_dump_cli, get_size
 
@@ -69,7 +71,7 @@ class Site(Base):
         os.rename(self.directory, os.path.join(self.bench.sites_directory, new_name))
         self.name = new_name
 
-    @job("Run After Migrate Steps")
+    @job("Run After Migrate Steps", write_scope="site")
     def run_after_migrate_steps_job(self, admin_password):
         """
         Run after migrate steps
@@ -226,7 +228,7 @@ class Site(Base):
 
         return {"output": data}
 
-    @job("Restore Site")
+    @job("Restore Site", write_scope="site")
     def restore_job(
         self,
         apps,
@@ -279,7 +281,7 @@ class Site(Base):
 
         return self.bench_execute("list-apps")
 
-    @job("Migrate Site")
+    @job("Migrate Site", write_scope="site")
     def migrate_job(self, skip_failing_patches=False, activate=True):
         self.migrate(skip_failing_patches=skip_failing_patches)
         if activate:
@@ -304,7 +306,7 @@ class Site(Base):
         finally:
             self.bench.drop_mariadb_user(self.name, mariadb_root_password, self.database)
 
-    @job("Reinstall Site")
+    @job("Reinstall Site", write_scope="site")
     def reinstall_job(
         self,
         mariadb_root_password,
@@ -312,11 +314,11 @@ class Site(Base):
     ):
         return self.reinstall(mariadb_root_password, admin_password)
 
-    @job("Install App on Site")
+    @job("Install App on Site", write_scope="site")
     def install_app_job(self, app):
         self.install_app(app)
 
-    @job("Uninstall App on Site")
+    @job("Uninstall App on Site", write_scope="site")
     def uninstall_app_job(self, app, offsite=None):
         backups = None
         if offsite:
@@ -350,7 +352,7 @@ class Site(Base):
 
         self.set_config(new_config)
 
-    @job("Add Domain", priority="high")
+    @job("Add Domain", priority="high", write_scope="site")
     def add_domain(self, domain):
         domains = set(self.config.get("domains", []))
         domains.add(domain)
@@ -358,7 +360,7 @@ class Site(Base):
         self.bench.setup_nginx()
         self.bench.server.reload_nginx()
 
-    @job("Remove Domain", priority="high")
+    @job("Remove Domain", priority="high", write_scope="site")
     def remove_domain(self, domain):
         domains = set(self.config.get("domains", []))
         domains.discard(domain)
@@ -400,7 +402,7 @@ class Site(Base):
         self.db_instance("root", mariadb_root_password).remove_user(user)
         return {}
 
-    @job("Create Database User", priority="high")
+    @job("Create Database User", priority="high", write_scope="site")
     def create_database_user_job(self, user, password, mariadb_root_password):
         return self.create_database_user(user, password, mariadb_root_password)
 
@@ -414,7 +416,7 @@ class Site(Base):
             "database": self.database,
         }
 
-    @job("Remove Database User", priority="high")
+    @job("Remove Database User", priority="high", write_scope="site")
     def remove_database_user_job(self, user, mariadb_root_password):
         return self.remove_database_user(user, mariadb_root_password)
 
@@ -426,7 +428,7 @@ class Site(Base):
         self.db_instance("root", mariadb_root_password).remove_user(user)
         return {}
 
-    @job("Modify Database User Permissions", priority="high")
+    @job("Modify Database User Permissions", priority="high", write_scope="site")
     def modify_database_user_permissions_job(self, user, mode, permissions, mariadb_root_password):
         return self.modify_database_user_permissions(user, mode, permissions, mariadb_root_password)
 
@@ -438,7 +440,7 @@ class Site(Base):
         self.db_instance("root", mariadb_root_password).modify_user_permissions(user, mode, permissions)
         return {}
 
-    @job("Setup ERPNext", priority="high")
+    @job("Setup ERPNext", priority="high", write_scope="site")
     def setup_erpnext(self, user, config):
         self.create_user(
             user["email"],
@@ -448,11 +450,9 @@ class Site(Base):
         self.update_erpnext_config(config)
         return {"sid": self.sid(user["email"])}
 
-    @job("Restore Site Tables", priority="high")
+    @job("Restore Site Tables", priority="high", write_scope="site")
     def restore_site_tables_job(self, activate):
-        self.restore_site_tables()
-        if activate:
-            self.disable_maintenance_mode()
+        raise RuntimeError("Legacy Site Update table restore is disabled")
 
     @step("Restore Site Tables")
     def restore_site_tables(self):
@@ -498,11 +498,11 @@ class Site(Base):
         command = f"execute frappe.desk.page.setup_wizard.setup_wizard.setup_complete --kwargs {payload}"
         return self.bench_execute(command)
 
-    @job("Update Site Configuration", priority="high")
+    @job("Update Site Configuration", priority="high", write_scope="site")
     def update_config_job(self, value, remove):
         self.update_config(value, remove)
 
-    @job("Reset Site Usage", priority="high")
+    @job("Reset Site Usage", priority="high", write_scope="site")
     def reset_site_usage_job(self):
         return self.reset_site_usage()
 
@@ -521,7 +521,7 @@ class Site(Base):
             data["delete"].append(delete)
         return data
 
-    @job("Update Saas Plan")
+    @job("Update Saas Plan", write_scope="site")
     def update_saas_plan(self, plan):
         self.update_plan(plan)
 
@@ -655,6 +655,7 @@ class Site(Base):
                     "s3",
                     aws_access_key_id=auth["ACCESS_KEY"],
                     aws_secret_access_key=auth["SECRET_KEY"],
+                    endpoint_url=auth.get("ENDPOINT_URL") or None,
                     region_name=region,
                 )
             else:
@@ -662,6 +663,7 @@ class Site(Base):
                     "s3",
                     aws_access_key_id=auth["ACCESS_KEY"],
                     aws_secret_access_key=auth["SECRET_KEY"],
+                    endpoint_url=auth.get("ENDPOINT_URL") or None,
                 )
 
             for backup_file in backup_files.values():
@@ -742,6 +744,88 @@ class Site(Base):
             data["tables"][table] = output
         return data
 
+    def _inplace_db(self, cli, args, input_file=None, output=subprocess.PIPE):
+        command = [
+            cli,
+            "--no-defaults",
+            "--protocol=tcp",
+            "--host",
+            self.host,
+            "--port",
+            str(self.db_port),
+            "--user",
+            self.user,
+            *args,
+        ]
+        result = subprocess.run(
+            command,
+            env={**os.environ, "MYSQL_PWD": self.password},
+            stdin=input_file,
+            stdout=output,
+            stderr=subprocess.DEVNULL,
+        )
+        if result.returncode:
+            raise RuntimeError("In-place recovery database command failed")
+        return result.stdout
+
+    def inplace_database_target(self):
+        identity = self._inplace_db(
+            db_client_cli(),
+            ["-NB", "--execute", "SELECT DATABASE(), @@hostname, @@port, @@server_id", "--", self.database],
+        )
+        return [self.host, int(self.db_port), self.database], identity.decode().rstrip("\n").split("\t")
+
+    def _inplace_inventory(self):
+        rows = self._inplace_db(
+            db_client_cli(), ["-NB", "--execute", "SHOW FULL TABLES", "--", self.database]
+        )
+        return dict(row.split("\t") for row in rows.decode().splitlines())
+
+    def inplace_snapshot_estimate(self):
+        result = self._inplace_db(
+            db_client_cli(),
+            [
+                "-NB",
+                "--execute",
+                "SELECT COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0) FROM information_schema.TABLES"
+                " WHERE TABLE_SCHEMA = DATABASE()",
+                "--",
+                self.database,
+            ],
+        )
+        return int(result.strip())
+
+    def backup_inplace_tables(self, baseline):
+        tables = list(self._inplace_inventory())
+        command = [
+            db_dump_cli(),
+            "--no-defaults",
+            "--protocol=tcp",
+            "--host",
+            self.host,
+            "--port",
+            str(self.db_port),
+            "--user",
+            self.user,
+            "--single-transaction",
+            "--quick",
+            "--skip-lock-tables",
+            "--hex-blob",
+            "--",
+            self.database,
+        ]
+        with gzip.open(baseline / "database.sql.gz", "xb") as snapshot, subprocess.Popen(
+            command,
+            env={**os.environ, "MYSQL_PWD": self.password},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as dump:
+            shutil.copyfileobj(dump.stdout, snapshot)
+            if dump.wait():
+                raise RuntimeError("In-place database snapshot failed")
+        with (baseline / "previous_tables.json").open("x") as inventory:
+            json.dump(tables, inventory)
+
     @step("Run App Specific Scripts")
     def run_app_scripts(self, scripts: dict[str, str]):
         for app_name in scripts:
@@ -781,7 +865,7 @@ class Site(Base):
     def build_search_index(self):
         return self.bench_execute("build-search-index")
 
-    @job("Clear Cache")
+    @job("Clear Cache", write_scope="site")
     def clear_cache_job(self):
         self.clear_cache()
         self.clear_website_cache()
@@ -854,14 +938,14 @@ class Site(Base):
     def resume_scheduler(self):
         return self.bench_execute("scheduler resume")
 
-    @job("Fix global search")
+    @job("Fix global search", write_scope="site")
     def fix_global_search(self):
         self.truncate_global_search()
         self.rebuild_global_search()
 
     @step("Truncate Global Search Table")
     def truncate_global_search(self):
-        return self.run_sql_query("TRUNCATE TABLE __global_search", commit=True, as_dict=False)
+        return self._run_sql_query("TRUNCATE TABLE __global_search", commit=True, as_dict=False)
 
     @step("Rebuild global search")
     def rebuild_global_search_step(self):
@@ -1002,7 +1086,7 @@ print(">>>" + frappe.session.sid + "<<<")
             return True
         return value == "1"
 
-    @job("Backup Site", priority="backup")
+    @job("Backup Site", priority="backup", write_scope="site")
     def backup_job(  # noqa: C901
         self,
         with_files=False,
@@ -1518,7 +1602,7 @@ print(">>>" + frappe.session.sid + "<<<")
 
         return {"backups": backup_files, "offsite": uploaded_files}
 
-    @job("Optimize Tables")
+    @job("Optimize Tables", write_scope="site")
     def optimize_tables_job(self, tables: list[str] | None):
         return self.optimize_tables(tables)
 
@@ -1701,7 +1785,7 @@ print(">>>" + frappe.session.sid + "<<<")
     def apps_as_json(self):
         return json.loads(self.bench_execute("list-apps -f json")["output"])[self.name]
 
-    @job("Add Database Index")
+    @job("Add Database Index", write_scope="site")
     def add_database_index(self, doctype, columns=None):
         if not columns:
             return
@@ -1774,6 +1858,11 @@ print(">>>" + frappe.session.sid + "<<<")
         return database.fetch_database_table_sizes()
 
     def run_sql_query(self, query: str, commit: bool = False, as_dict: bool = False):
+        # DDL and some session operations can write even with commit=False.
+        with hold_bench_write(self.bench):
+            return self._run_sql_query(query, commit, as_dict)
+
+    def _run_sql_query(self, query, commit, as_dict):
         db = self.db_instance()
         success, output = db.execute_query(query, commit=commit, as_dict=as_dict)
         response = {"success": success, "data": output}

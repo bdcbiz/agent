@@ -21,9 +21,17 @@ from agent.base import AgentException
 from agent.builder import ImageBuilder, PatchImageBuilder
 from agent.database import JSONEncoderForSQLQueryResult
 from agent.database_physical_backup import DatabasePhysicalBackup
-from agent.database_physical_restore import DatabasePhysicalRestore
 from agent.database_server import DatabaseServer
 from agent.exceptions import BenchNotExistsException, SiteNotExistsException
+from agent.inplace_receipt import (
+    ReceiptRefused,
+    ReceiptStore,
+    hold_bench_write,
+    hold_server_scope,
+    hold_server_writes,
+    validate_request,
+    verify_bench_root,
+)
 from agent.job import Job as AgentJob
 from agent.job import JobModel, connection
 from agent.minio import Minio
@@ -363,6 +371,8 @@ def update_server_config():
     config = request.json
     if not isinstance(config, dict):
         return jsonify({"error": "Invalid config payload; expected a JSON object."}), 400
+    if "benches_directory" in config:
+        raise ReceiptRefused("Use the reserved change-bench-directory operation to change the bench root")
     sanitized_config = {key: value for key, value in config.items() if key not in SENSITIVE_CONFIG_KEYS}
     stripped_keys = set(config.keys()) - set(sanitized_config.keys())
     if stripped_keys:
@@ -511,7 +521,9 @@ def get_log(bench, site, log):
 def get_site_sid(bench, site):
     data = request.json or {}
     user = data.get("user") or "Administrator"
-    return {"sid": Server().benches[bench].sites[site].sid(user=user)}
+    current = Server().benches[bench]
+    with hold_bench_write(current):
+        return {"sid": current.sites[site].sid(user=user)}
 
 
 @application.route("/benches", methods=["POST"])
@@ -851,7 +863,9 @@ def database_process_list(bench, site):
 )
 def database_kill_process(bench, site, pid):
     data = request.json
-    Server().benches[bench].sites[site].kill_database_process(pid, data["mariadb_root_password"])
+    current = Server().benches[bench]
+    with hold_bench_write(current):
+        current.sites[site].kill_database_process(pid, data["mariadb_root_password"])
     return {}
 
 
@@ -982,16 +996,7 @@ def update_site_pull(bench, site):
 )
 @validate_bench_and_site
 def update_site_recover_migrate(bench, site):
-    data = request.json
-    job = Server().update_site_recover_migrate_job(
-        site,
-        bench,
-        data["target"],
-        data.get("activate", True),
-        data.get("rollback_scripts", {}),
-        data.get("restore_touched_tables", True),
-    )
-    return {"job": job}
+    return {"message": "Legacy Site Update recovery is disabled"}, 409
 
 
 @application.route(
@@ -1000,9 +1005,7 @@ def update_site_recover_migrate(bench, site):
 )
 @validate_bench_and_site
 def restore_site_tables(bench, site):
-    data = request.json
-    job = Server().benches[bench].sites[site].restore_site_tables_job(data.get("activate", True))
-    return {"job": job}
+    return {"message": "Legacy Site Update recovery is disabled"}, 409
 
 
 @application.route(
@@ -1011,9 +1014,7 @@ def restore_site_tables(bench, site):
 )
 @validate_bench_and_site
 def update_site_recover_pull(bench, site):
-    data = request.json
-    job = Server().update_site_recover_pull_job(site, bench, data["target"], data.get("activate", True))
-    return {"job": job}
+    return {"message": "Legacy Site Update recovery is disabled"}, 409
 
 
 @application.route(
@@ -1022,8 +1023,7 @@ def update_site_recover_pull(bench, site):
 )
 @validate_bench_and_site
 def update_site_recover(bench, site):
-    job = Server().update_site_recover_job(site, bench)
-    return {"job": job}
+    return {"message": "Legacy Site Update recovery is disabled"}, 409
 
 
 @application.route("/benches/<string:bench>/sites/<string:site>/archive", methods=["POST"])
@@ -1299,18 +1299,7 @@ def physical_backup_database():
 
 @application.route("/database/physical-restore", methods=["POST"])
 def physical_restore_database():
-    data = request.json
-    job = DatabasePhysicalRestore(
-        backup_db=data["backup_db"],
-        target_db=data["target_db"],
-        target_db_root_password=data["target_db_root_password"],
-        target_db_port=3306,
-        target_db_host=data["private_ip"],
-        backup_db_base_directory=data.get("backup_db_base_directory", ""),
-        restore_specific_tables=data.get("restore_specific_tables", False),
-        tables_to_restore=data.get("tables_to_restore", []),
-    ).create_restore_job()
-    return {"job": job}
+    return {"message": "Legacy physical overwrite is disabled"}, 409
 
 
 @application.route("/database/update-schema-sizes", methods=["POST"])
@@ -1750,7 +1739,9 @@ def agent_jobs(id=None, ids=None):
 @application.route("/update", methods=["POST"])
 def update_agent():
     data = request.json
-    Server().update_agent_web(url=data.get("url"), branch=data.get("branch"))
+    server = Server()
+    with hold_server_writes(server):
+        server.update_agent_web(url=data.get("url"), branch=data.get("branch"))
     return {"message": "Success"}
 
 
@@ -1875,6 +1866,11 @@ def patch_app(bench, app):
     return {"job": job}
 
 
+@application.errorhandler(ReceiptRefused)
+def guarded_write_refused(error):
+    return {"output": str(error)}, 409
+
+
 @application.errorhandler(Exception)
 def all_exception_handler(error):
     try:
@@ -1893,12 +1889,13 @@ def all_exception_handler(error):
 def docker_execute(bench: str):
     data = request.json
     _bench = Server().benches[bench]
-    result: ExecuteReturn = _bench.docker_execute(
-        command=data.get("command"),
-        subdir=data.get("subdir"),
-        non_zero_throw=False,
-        as_root=data.get("as_root"),
-    )
+    with hold_bench_write(_bench):
+        result: ExecuteReturn = _bench.docker_execute(
+            command=data.get("command"),
+            subdir=data.get("subdir"),
+            non_zero_throw=False,
+            as_root=data.get("as_root"),
+        )
 
     result["start"] = result["start"].isoformat()
     result["end"] = result["end"].isoformat()
@@ -1945,27 +1942,47 @@ def docker_cache_utils(method: str):
 
 
 @application.route("/benches/<string:bench>/update_inplace", methods=["POST"])
-def update_inplace(bench: str):
-    sites = request.json.get("sites")
-    apps = request.json.get("apps")
-    image = request.json.get("image")
-    _bench = Server().benches[bench]
-    job = _bench.update_inplace(
-        sites,
-        image,
-        apps,
-    )
-    return {"job": job}
-
-
 @application.route("/benches/<string:bench>/recover_update_inplace", methods=["POST"])
-def recover_update_inplace(bench: str):
-    _bench = Server().benches[bench]
-    job = _bench.recover_update_inplace(
-        request.json.get("sites"),
-        request.json.get("image"),
-    )
-    return {"job": job}
+def legacy_inplace_disabled(bench: str):
+    return {"message": "Legacy in-place update and recovery are disabled"}, 409
+
+
+@application.route("/benches/<string:bench>/update_inplace_guarded", methods=["POST"])
+def update_inplace_guarded(bench: str):
+    data = request.get_json(silent=True) or {}
+    guard = data.get("guard") if isinstance(data, dict) else None
+    try:
+        validate_request(guard)
+    except ReceiptRefused as error:
+        return {"guarded_outcome": "refused", "message": str(error)}, 409
+    return {"job": Server().benches[bench].update_inplace_guarded(guard, data["apps"])}
+
+
+@application.route("/benches/<string:bench>/finalize_guarded_update", methods=["POST"])
+def finalize_guarded_update(bench: str):
+    try:
+        return Server().benches[bench].finalize_guarded_update(request.get_json(silent=True))
+    except ReceiptRefused as error:
+        return {"message": str(error)}, 409
+
+
+@application.route("/benches/<string:bench>/guarded_site_state", methods=["GET"])
+def guarded_site_state(bench: str):
+    target = Server().benches[bench]
+    with hold_server_scope(target.server):
+        verify_bench_root(target)
+        with ReceiptStore(target.directory).lock():
+            return {"maintenance": target.guarded_site_state(sorted(target.sites))}
+
+
+@application.route("/benches/<string:bench>/guarded_recovery_handoff", methods=["POST"])
+def guarded_recovery_handoff(bench: str):
+    guard = request.get_json(silent=True)
+    try:
+        validate_request(guard, check_age=False)
+    except ReceiptRefused as error:
+        return {"message": str(error)}, 409
+    return {"job": Server().benches[bench].guarded_recovery_handoff(guard)}
 
 
 @application.route("/benches/database_host", methods=["POST"])

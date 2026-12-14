@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import traceback
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import wrapt
@@ -24,6 +25,7 @@ from rq.command import send_stop_job_command
 from rq.job import Job as RQJob
 
 from agent.callbacks import callback
+from agent.inplace_receipt import hold_bench_write, hold_server_writes
 
 if TYPE_CHECKING:
     from agent.base import Base
@@ -163,19 +165,22 @@ def step(name):
     def wrapper(wrapped, instance: Base, args, kwargs):
         from agent.base import AgentException
 
-        instance.step_record.start(name, instance.job_record.model.id)
+        previous = instance.step_record
+        record = Step()
+        record.start(name, instance.job_record.model.id)
+        instance.step_record = record
         try:
             result = wrapped(*args, **kwargs)
         except AgentException as e:
-            instance.step_record.failure(e.data)
-            raise e
-        except Exception as e:
-            instance.step_record.failure({"traceback": "".join(traceback.format_exc())})
-            raise e
+            record.failure(e.data)
+            raise
+        except Exception:
+            record.failure({"traceback": "".join(traceback.format_exc())})
+            raise
         else:
-            instance.step_record.success(result)
+            record.success(result)
         finally:
-            instance.step_record = None
+            instance.step_record = previous
         return result
 
     return wrapper
@@ -255,7 +260,19 @@ def resolve_job_timeout(*candidates) -> int:
     return DEFAULT_TIMEOUT
 
 
-def job(name: str, priority="default", timeout=None, on_success=None, on_failure=None):
+def _write_reservation(scope, instance):
+    if scope == "server":
+        return hold_server_writes(instance)
+    if scope == "bench":
+        return hold_bench_write(instance)
+    if scope == "site":
+        return hold_bench_write(instance.bench)
+    if scope is None:
+        return nullcontext()
+    raise ValueError(f"Unknown Agent job write scope: {scope}")
+
+
+def job(name: str, priority="default", timeout=None, on_success=None, on_failure=None, *, write_scope=None):
     @wrapt.decorator
     def wrapper(wrapped, instance: Base, args, kwargs):
         from agent.base import AgentException
@@ -263,7 +280,8 @@ def job(name: str, priority="default", timeout=None, on_success=None, on_failure
         if get_current_job(connection=connection()):
             instance.job_record.start()
             try:
-                result = wrapped(*args, **kwargs)
+                with _write_reservation(write_scope, instance):
+                    result = wrapped(*args, **kwargs)
             except AgentException as e:
                 instance.job_record.failure(e.data)
                 raise e

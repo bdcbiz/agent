@@ -153,7 +153,7 @@ class Server(Base):
             "config": self.config,
         }
 
-    @job("New Bench", priority="low")
+    @job("New Bench", priority="low", write_scope="server")
     def new_bench(
         self,
         name,
@@ -235,7 +235,7 @@ class Server(Base):
             "total": round((unused_images_size + total_archived_folder_size) / 1024**3, 2),
         }
 
-    @job("Force Remove Zombie Benches")
+    @job("Force Remove Zombie Benches", write_scope="server")
     def force_remove_zombie_benches(self, bench_names: list[str]):
         return self._force_remove_zombie_benches(bench_names)
 
@@ -271,7 +271,7 @@ class Server(Base):
         for image in images:
             self.execute(f"docker push {shlex.quote(image)}")
 
-    @job("Remove Redis Localhost Bind")
+    @job("Remove Redis Localhost Bind", write_scope="server")
     def remove_redis_localhost_bind(self):
         """Bind redis to 0.0.0.0 on all benches"""
         return self._remove_redis_localhost_bind()
@@ -308,7 +308,7 @@ class Server(Base):
         self._check_site_on_bench(name)
         self.execute(f"docker rm {shlex.quote(name)} --force")
 
-    @job("Run Benches on Shared FS")
+    @job("Run Benches on Shared FS", write_scope="server")
     def change_bench_directory(
         self,
         directory: str,
@@ -394,7 +394,7 @@ class Server(Base):
             bench.generate_supervisor_config()  # Should set gunicorn access log if it does not exist
             bench.start(secondary_server_private_ip=secondary_server_private_ip)
 
-    @job("Stop Bench Workers")
+    @job("Stop Bench Workers", write_scope="server")
     def stop_bench_workers(self):
         self._stop_bench_workers()
 
@@ -407,7 +407,7 @@ class Server(Base):
                 as_root=True,
             )
 
-    @job("Start Bench Workers")
+    @job("Start Bench Workers", write_scope="server")
     def start_bench_workers(self):
         self._start_bench_workers()
 
@@ -420,7 +420,7 @@ class Server(Base):
                 as_root=True,
             )
 
-    @job("Force Remove All Benches")
+    @job("Force Remove All Benches", write_scope="server")
     def force_remove_all_benches(self):
         self._force_remove_all_benches()
 
@@ -429,7 +429,7 @@ class Server(Base):
         for _, bench in self.benches.items():
             bench.execute(f"docker rm {bench.name} --force")
 
-    @job("Archive Bench", priority="low")
+    @job("Archive Bench", priority="low", write_scope="server")
     def archive_bench(self, name):
         bench_directory = os.path.join(self.benches_directory, name)
         if not os.path.exists(bench_directory):
@@ -462,7 +462,7 @@ class Server(Base):
                 return
             self.execute(f"docker rmi {shlex.quote(image_tag)} --force")
 
-    @job("Cleanup Unused Files", priority="low")
+    @job("Cleanup Unused Files", priority="low", write_scope="server")
     def cleanup_unused_files(self, force: bool = False):
         self.remove_archived_benches(force)
         self.remove_temporary_files(force)
@@ -554,7 +554,7 @@ class Server(Base):
     def move_bench_to_archived_directory(self, bench_name):
         self._move_bench_to_archived_directory(bench_name)
 
-    @job("Update Site Pull", priority="low")
+    @job("Update Site Pull", priority="low", write_scope="server")
     def update_site_pull_job(self, name, source, target, activate):
         source = Bench(source, self)
         site = Site(name, source)
@@ -575,7 +575,7 @@ class Server(Base):
         if activate:
             site.disable_maintenance_mode()
 
-    @job("Update Site Migrate", priority="low")
+    @job("Update Site Migrate", priority="low", write_scope="server")
     def update_site_migrate_job(
         self,
         name,
@@ -635,7 +635,7 @@ class Server(Base):
             # v12 does not have build_search_index command
             site.build_search_index()
 
-    @job("Deactivate Site", priority="high")
+    @job("Deactivate Site", priority="high", write_scope="server")
     def deactivate_site_job(self, name, bench):
         source = Bench(bench, self)
         site = Site(name, source)
@@ -643,7 +643,7 @@ class Server(Base):
         site.enable_maintenance_mode()
         site.wait_till_ready()
 
-    @job("Activate Site", priority="high")
+    @job("Activate Site", priority="high", write_scope="server")
     def activate_site_job(self, name, bench):
         source = Bench(bench, self)
         site = Site(name, source)
@@ -654,48 +654,17 @@ class Server(Base):
             # v12 does not have build_search_index command
             site.build_search_index()
 
-    @job("Recover Failed Site Migrate", priority="high")
+    @job("Recover Failed Site Migrate", priority="high", write_scope="server")
     def update_site_recover_migrate_job(
         self, name, source, target, activate, rollback_scripts, restore_touched_tables
     ):
-        source = Bench(source, self)
-        target = Bench(target, self)
+        raise RuntimeError("Legacy Site Update recovery is disabled")
 
-        site = Site(name, source)
-        self.move_site(site, target)
-
-        source.setup_nginx()
-        target.setup_nginx_target()
-        self.reload_nginx()
-
-        site = Site(name, target)
-        if restore_touched_tables:
-            site.restore_touched_tables()
-
-        if rollback_scripts:
-            site.run_app_scripts(rollback_scripts)
-
-        if activate:
-            site.disable_maintenance_mode()
-
-    @job("Recover Failed Site Pull", priority="high")
+    @job("Recover Failed Site Pull", priority="high", write_scope="server")
     def update_site_recover_pull_job(self, name, source, target, activate):
-        source = Bench(source, self)
-        target = Bench(target, self)
+        raise RuntimeError("Legacy Site Update recovery is disabled")
 
-        site = Site(name, source)
-        self.move_site(site, target)
-
-        source.setup_nginx()
-        target.setup_nginx_target()
-        self.reload_nginx()
-
-        site = Site(name, target)
-
-        if activate:
-            site.disable_maintenance_mode()
-
-    @job("Move Site to Bench")
+    @job("Move Site to Bench", write_scope="server")
     def move_site_to_bench(self, name, source, target, deactivate, activate, skip_failing_patches):
         # Dangerous method (no backup),
         # use update_site_migrate if you don't know what you're doing
@@ -725,10 +694,9 @@ class Server(Base):
         if activate:
             site.disable_maintenance_mode()
 
-    @job("Recover Failed Site Update", priority="high")
+    @job("Recover Failed Site Update", priority="high", write_scope="server")
     def update_site_recover_job(self, name, bench):
-        site = self.benches[bench].sites[name]
-        site.disable_maintenance_mode()
+        raise RuntimeError("Legacy Site Update recovery is disabled")
 
     @step("Move Site")
     def move_site(self, site, target):
@@ -768,7 +736,7 @@ class Server(Base):
             command = f"docker pull {shlex.quote(image_tag)}"
             self.execute(command, directory=self.directory)
 
-    @job("Reload NGINX")
+    @job("Reload NGINX", write_scope="server")
     def restart_nginx(self):
         return self.reload_nginx()
 
@@ -780,7 +748,7 @@ class Server(Base):
     def update_supervisor(self):
         return self._update_supervisor()
 
-    @job("Update Database Host", priority="high")
+    @job("Update Database Host", priority="high", write_scope="server")
     def update_database_host_job(self, db_host: str):
         self.update_database_host_step(db_host)
 
@@ -795,7 +763,7 @@ class Server(Base):
     def setup_proxysql(self, password):
         self.update_config({"proxysql_admin_password": password})
 
-    @job("Add Servers to ACL")
+    @job("Add Servers to ACL", write_scope="server")
     def add_to_acl(self, secondary_server_private_ip: str) -> None:
         return self._add_to_acl(secondary_server_private_ip)
 
@@ -806,7 +774,7 @@ class Server(Base):
             secondary_server_private_ip=secondary_server_private_ip,
         )
 
-    @job("Remove Server from ACL")
+    @job("Remove Server from ACL", write_scope="server")
     def remove_from_acl(self, secondary_server_private_ip: str) -> None:
         return self._remove_from_acl(secondary_server_private_ip)
 
@@ -817,7 +785,7 @@ class Server(Base):
             secondary_server_private_ip=secondary_server_private_ip,
         )
 
-    @job("Update NGINX IP access")
+    @job("Update NGINX IP access", write_scope="server")
     def update_nginx_access(self, ip_accept: list[str], ip_drop: list[str], proxy_ip: str | None = None):
         self.update_config_ip(ip_accept, ip_drop, proxy_ip)
         self.update_agent_nginx_config()
@@ -1314,8 +1282,28 @@ class Server(Base):
         environment = Environment(**options)
         template = environment.get_template(template)
 
-        with open(outfile, "w") as f:
-            f.write(template.render(**context))
+        rendered = template.render(**context)
+        output_directory = os.path.dirname(outfile) or "."
+        output_mode = os.stat(outfile).st_mode & 0o777 if os.path.exists(outfile) else 0o644
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=output_directory,
+                prefix=f".{os.path.basename(outfile)}.",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = temporary_file.name
+                temporary_file.write(rendered)
+                temporary_file.flush()
+                os.fsync(temporary_file.fileno())
+            os.chmod(temporary_path, output_mode)
+            os.replace(temporary_path, outfile)
+            temporary_path = None
+        finally:
+            if temporary_path is not None:
+                with suppress(FileNotFoundError):
+                    os.unlink(temporary_path)
 
     def _update_supervisor(self):
         self.execute("sudo supervisorctl reread")

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 import os
@@ -6,17 +7,21 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 import unittest
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from unittest.mock import Mock, patch
 
 from agent.inplace_image import verify_app_content
-from agent.inplace_receipt import ReceiptRefused
+from agent.inplace_receipt import ReceiptRefused, ReceiptStore
 
 BENCH = PurePosixPath("/bench")
 IMAGE = "sha256:" + "2" * 64
 IMAGE_CONTAINER = "3" * 64
 LIVE_CONTAINER = "4" * 64
+PROOF_CONTAINER = "5" * 64
+RESTORED_CONTAINER = "6" * 64
 SOURCE_PATH = "portal/api/teachers.py"
 SOURCE_MTIME = 1797261821  # 2026-12-14 15:23:41 UTC
 STALE_MTIME = 1797178754  # 2026-12-13 16:19:14 UTC
@@ -84,26 +89,90 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
                 member.linkname = target
                 archive.addfile(member)
 
-    def verify(self, committed, running, links=None):
-        def docker(command, **kwargs):
-            if command[1] == "cp":
-                container = command[2].split(":", 1)[0]
-                files = {IMAGE_CONTAINER: committed, LIVE_CONTAINER: running}[container]
-                self.archive(kwargs["stdout"], files, links or {})
-            elif command[1:3] == ["exec", "-i"]:
-                self.assertEqual(
-                    command[3:11],
-                    ["--user", "frappe", LIVE_CONTAINER, "/bench/env/bin/python", "-I", "-S", "-B", "-c"],
+    def create_verifier(self, command, state):
+        if "--mount" not in command:
+            return Mock(stdout=IMAGE_CONTAINER + "\n")
+        self.assertEqual(command[command.index("--network") + 1], "none")
+        self.assertEqual(command[command.index("--pull") + 1], "never")
+        self.assertIn("--read-only", command)
+        position = command.index("--entrypoint")
+        self.assertEqual(command[position + 1 : position + 3], ["/bench/env/bin/python", IMAGE])
+        state["flags"] = command[position + 3 :]
+        self.assertEqual(state["flags"][:4], ["-I", "-S", "-B", "-c"])
+        mount = command[command.index("--mount") + 1]
+        self.assertTrue(mount.endswith(",target=/guarded-bytecode,readonly"))
+        state["staged"] = Path(mount.split(",")[1].split("=", 1)[1])
+        return Mock(stdout=PROOF_CONTAINER + "\n")
+
+    def verify(
+        self,
+        committed,
+        running,
+        links=None,
+        *,
+        evidence=None,
+        container_id=LIVE_CONTAINER,
+        verifier_image=IMAGE,
+        verifier_writable=False,
+        snapshot_competitor=False,
+    ):
+        state = {}
+
+        def inspect(command):
+            if command[-1] != PROOF_CONTAINER:
+                return Mock(stdout="null" if command[-1] == container_id else "[]")
+            return Mock(
+                stdout=json.dumps(
+                    [
+                        verifier_image,
+                        True,
+                        "none",
+                        [
+                            {
+                                "Type": "bind",
+                                "Source": str(state["staged"]),
+                                "Destination": "/guarded-bytecode",
+                                "RW": verifier_writable,
+                            }
+                        ],
+                    ]
                 )
-                return RUN([*self.bench_python, *command[7:]], **kwargs)
-            elif command[1] == "create":
-                return Mock(stdout=IMAGE_CONTAINER + "\n")
-            elif command[1:3] == ["container", "inspect"]:
-                return Mock(stdout="null" if command[-1] == LIVE_CONTAINER else "[]")
+            )
+
+        def start(command, **kwargs):
+            self.assertEqual(command[-1], PROOF_CONTAINER)
+            self.assertEqual(verifier_image, IMAGE)
+            self.assertFalse(verifier_writable)
+            staged = state["staged"]
+            self.assertEqual((staged / "0" / "teachers.py").read_bytes(), self.source)
+            if snapshot_competitor:
+                (staged / "0" / "teachers.so").touch()
+            return RUN([*self.bench_python, *state["flags"][:-1], str(staged)], **kwargs)
+
+        def copy(command, **kwargs):
+            container = command[2].split(":", 1)[0]
+            files = {IMAGE_CONTAINER: committed, container_id: running}[container]
+            self.archive(kwargs["stdout"], files, links or {})
+
+        def live_path_check(command, **kwargs):
+            # The only live command may check the app path. Never run Python there.
+            self.assertEqual(command[2:5], [container_id, "sh", "-ec"])
             return Mock()
 
+        handlers = {
+            "cp": copy,
+            "create": lambda command, **kwargs: self.create_verifier(command, state),
+            "container": lambda command, **kwargs: inspect(command),
+            "start": start,
+            "exec": live_path_check,
+            "rm": lambda command, **kwargs: Mock(),
+        }
+
+        def docker(command, **kwargs):
+            return handlers[command[1]](command, **kwargs)
+
         with patch("agent.inplace_image.subprocess.run", side_effect=docker):
-            return verify_app_content(str(BENCH), LIVE_CONTAINER, [], IMAGE)
+            return verify_app_content(str(BENCH), container_id, [], IMAGE, bytecode_evidence=evidence)
 
     def test_accepts_portal_stale_committed_cache_and_recompiled_running_cache(self):
         source = {SOURCE_PATH: self.source}
@@ -111,6 +180,85 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
             self.verify({**source, self.cache: self.stale}, {**source, self.cache: self.fresh}),
             r"^[a-f0-9]{64}$",
         )
+
+    def test_portal_restore_matches_persisted_receipt_for_the_full_pinned_tree(self):
+        committed = {SOURCE_PATH: self.source, self.cache: self.stale}
+        running = {SOURCE_PATH: self.source, self.cache: self.fresh}
+        payload = {
+            "version": 3,
+            "update_id": "a" * 32,
+            "issued_at": int(time.time()),
+            "sites": ["portal.test"],
+            "previous_image": IMAGE,
+            "image": "updated",
+            "mounts": [],
+        }
+        snapshots = {"portal.test": {"database.sql.gz": "fixture-digest"}}
+
+        def baseline():
+            differences = []
+            digest = self.verify(committed, running, evidence=differences)
+            return {
+                "image_id": IMAGE,
+                "app_tree_sha256": digest,
+                "accepted_bytecode_differences": differences,
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = ReceiptStore(directory)
+            failure = self.assertRaisesRegex(RuntimeError, "fixture update failed")
+            with failure, store.update(payload, baseline) as receipt:
+                store.seal(receipt, snapshots)
+                raise RuntimeError("fixture update failed")
+            recovery = store.handoff(payload, lambda sites: snapshots)["runtime"]
+
+        restored_differences = []
+        restored = self.verify(
+            committed, committed, evidence=restored_differences, container_id=RESTORED_CONTAINER
+        )
+        self.assertEqual(recovery["image_id"], IMAGE)
+        self.assertEqual(restored, recovery["app_tree_sha256"])
+        self.assertNotEqual(restored, self.verify(running, running))
+        self.assertEqual(restored_differences, [])
+        self.assertEqual(
+            recovery["accepted_bytecode_differences"],
+            [
+                {
+                    "path": "apps/" + self.cache,
+                    "committed_sha256": hashlib.sha256(self.stale).hexdigest(),
+                    "running_sha256": hashlib.sha256(self.fresh).hexdigest(),
+                    "proof": {
+                        "loader": "SourceFileLoader",
+                        "committed": "stale-timestamp-header",
+                        "running": "recompiled",
+                    },
+                }
+            ],
+        )
+
+    def test_refuses_untrusted_or_writable_verifier_before_running_it(self):
+        committed = {SOURCE_PATH: self.source, self.cache: self.stale}
+        running = {SOURCE_PATH: self.source, self.cache: self.fresh}
+        for settings in ({"verifier_image": "unverified"}, {"verifier_writable": True}):
+            with self.subTest(settings=settings), self.assertRaisesRegex(
+                ReceiptRefused, "pinned read-only image"
+            ):
+                self.verify(committed, running, **settings)
+
+    def test_refuses_cache_for_a_shadowed_or_nonstandard_loader(self):
+        source = {SOURCE_PATH: self.source}
+        for competitor in ("portal/api/teachers.so", "portal/api/teachers/__init__.py", "portal/hook.pth"):
+            with self.subTest(competitor=competitor), self.assertRaisesRegex(ReceiptRefused, "files differ"):
+                self.verify(
+                    {**source, self.cache: self.stale, competitor: b"unchanged"},
+                    {**source, self.cache: self.fresh, competitor: b"unchanged"},
+                )
+        with self.assertRaisesRegex(ReceiptRefused, "files differ"):
+            self.verify(
+                {**source, self.cache: self.stale},
+                {**source, self.cache: self.fresh},
+                snapshot_competitor=True,
+            )
 
     def test_accepts_definitely_stale_timestamp_with_identical_source_size(self):
         different = self.source.replace(b"revision = 2", b"revision = 9")

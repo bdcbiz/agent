@@ -1,6 +1,5 @@
 """Verify an in-place app tree against a local, immutable Docker image."""
 
-import base64
 import hashlib
 import json
 import re
@@ -123,9 +122,23 @@ class _AppTree:
             and path not in self.link_targets
         )
 
-    def encode(self, path):
+    def read(self, path):
         with self.archive.extractfile(self.members[path]) as stream:
-            return base64.b64encode(stream.read()).decode("ascii")
+            return stream.read()
+
+    def standard_source_candidate(self, path):
+        # A package or another supported module type can shadow a .py file.
+        return not any(
+            entry.suffix == ".pth"
+            or (
+                entry.parent == path.parent
+                and (
+                    entry.name == path.stem
+                    or (entry.name.startswith(path.stem + ".") and entry.suffix in {".so", ".pyd", ".pyc"})
+                )
+            )
+            for entry in self.members
+        )
 
     def mtime(self, path):
         member = self.members[path]
@@ -133,62 +146,182 @@ class _AppTree:
         return int(Decimal(member.pax_headers.get("mtime", str(member.mtime))))
 
 
-def _bytecode_proof_inputs(committed, running, root, differences):
+def _stage_cache(files, source, cache, committed, running):
+    files.mkdir()
+    files.chmod(0o755)
+    (files / source.name).write_bytes(running.read(source))
+    for side, tree in (("committed", committed), ("running", running)):
+        (files / side).write_bytes(tree.read(cache))
+    for file in files.iterdir():
+        file.chmod(0o444)
+
+
+def _bytecode_proof_inputs(committed, running, root, differences, staged):
     batch = []
     total = 0
-    for cache in sorted(differences):
+    for index, cache in enumerate(differences):
         if cache.parent.name != "__pycache__" or not re.fullmatch(r".+\.[^.]+\.pyc", cache.name):
             return []
-        name = cache.name.rsplit(".", 2)[0]
-        source = cache.parent.parent / (name + ".py")
+        source = cache.parent.parent / (cache.name.rsplit(".", 2)[0] + ".py")
         if any(not tree.plain_file(path) for tree in (committed, running) for path in (source, cache)):
             return []
-        if committed.entries[source] != running.entries[source]:
+        stored_cache = committed.entries[cache]
+        live_cache = running.entries[cache]
+        if (
+            committed.entries[source] != running.entries[source]
+            or stored_cache[:4] != live_cache[:4]
+            or stored_cache[5] != live_cache[5]
+            or not running.standard_source_candidate(source)
+        ):
             return []
-        total += committed.members[source].size + committed.members[cache].size + running.members[cache].size
+        total += running.members[source].size + committed.members[cache].size + running.members[cache].size
         if total > MAX_BYTECODE_PROOF_BYTES:
             return []
         try:
-            sides = [[tree.mtime(source), tree.encode(cache)] for tree in (committed, running)]
+            mtimes = [tree.mtime(source) for tree in (committed, running)]
         except (InvalidOperation, ValueError, OverflowError):
             return []
-        batch.append([str(root.parent / source), cache.name, running.encode(source), sides])
+        _stage_cache(staged / str(index), source, cache, committed, running)
+        batch.append([str(root.parent / source), cache.name, mtimes])
     return batch
 
 
-def _proven_bytecode_differences(container, root, committed, running):
-    if committed.entries.keys() != running.entries.keys():
-        return set()
-    differences = {
-        entry for entry, identity in committed.entries.items() if running.entries[entry] != identity
-    }
-    batch = _bytecode_proof_inputs(committed, running, root, differences)
-    if not batch:
-        return set()
+def _run_bytecode_proof(image_id, root, staged, batch):
+    name = "guarded-bytecode-proof-" + uuid.uuid4().hex
+    destination = "/guarded-bytecode"
     checker = Path(__file__).with_name("inplace_bytecode.py").read_text(encoding="utf-8")
-    result = subprocess.run(
-        [
-            "docker",
-            "exec",
-            "-i",
-            "--user",
-            "frappe",
-            container,
-            str(root.parent / "env/bin/python"),
-            "-I",
-            "-S",
-            "-B",
-            "-c",
-            checker,
-        ],
-        input=json.dumps(batch),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=30,
-        check=True,
-        text=True,
+    created = None
+    try:
+        created = subprocess.run(
+            [
+                "docker",
+                "create",
+                "--name",
+                name,
+                "--network",
+                "none",
+                "--pull",
+                "never",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--user",
+                "frappe",
+                "--workdir",
+                "/",
+                "--interactive",
+                "--mount",
+                f"type=bind,source={staged},target={destination},readonly",
+                "--entrypoint",
+                str(root.parent / "env/bin/python"),
+                image_id,
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                checker,
+                destination,
+            ],
+            capture_output=True,
+            timeout=60,
+            check=True,
+            text=True,
+        ).stdout.strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", created):
+            raise ReceiptRefused("Could not identify the guarded bytecode verifier")
+        identity, readonly, network, mounts = docker_inspect(
+            [
+                "container",
+                "inspect",
+                "--format",
+                "[{{json .Image}},{{json .HostConfig.ReadonlyRootfs}},"
+                "{{json .HostConfig.NetworkMode}},{{json .Mounts}}]",
+                created,
+            ]
+        )
+        if (
+            identity != image_id
+            or readonly is not True
+            or network != "none"
+            or len(mounts) != 1
+            or mounts[0]["Type"] != "bind"
+            or mounts[0]["Source"] != str(staged)
+            or mounts[0]["Destination"] != destination
+            or mounts[0]["RW"] is not False
+        ):
+            raise ReceiptRefused("Guarded bytecode verifier does not match the pinned read-only image")
+        result = subprocess.run(
+            ["docker", "start", "--attach", "--interactive", created],
+            input=json.dumps(batch),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=True,
+            text=True,
+        )
+    finally:
+        subprocess.run(
+            ["docker", "rm", "-f", "-v", name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=bool(created),
+        )
+    return json.loads(result.stdout)
+
+
+def _proven_bytecode_differences(image_id, root, committed, running):
+    if committed.entries.keys() != running.entries.keys():
+        return {}
+    differences = sorted(
+        entry for entry, identity in committed.entries.items() if running.entries[entry] != identity
     )
-    return differences if result.stdout.strip() == "true" else set()
+    if not differences:
+        return {}
+    with tempfile.TemporaryDirectory(prefix="guarded-bytecode-") as directory:
+        staged = Path(directory).resolve()
+        staged.chmod(0o755)
+        batch = _bytecode_proof_inputs(committed, running, root, differences, staged)
+        if not batch:
+            return {}
+        try:
+            results = _run_bytecode_proof(image_id, root, staged, batch)
+        except ValueError:
+            return {}
+    methods = {"recompiled", "stale-timestamp-header"}
+    if (
+        not isinstance(results, list)
+        or len(results) != len(differences)
+        or any(
+            not isinstance(pair, list) or len(pair) != 2 or any(reason not in methods for reason in pair)
+            for pair in results
+        )
+    ):
+        return {}
+    return dict(zip(differences, results))
+
+
+def _app_content_evidence(image_id, root, committed, running):
+    proofs = _proven_bytecode_differences(image_id, root, committed, running)
+    if committed.entries.keys() != running.entries.keys() or any(
+        running.entries[entry] != identity and entry not in proofs
+        for entry, identity in committed.entries.items()
+    ):
+        raise ReceiptRefused("Running app files differ from the committed image")
+    entries = {str(entry): identity for entry, identity in committed.entries.items()}
+    digest = hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+    evidence = [
+        {
+            "path": str(path),
+            "committed_sha256": committed.entries[path][4],
+            "running_sha256": running.entries[path][4],
+            "proof": {"loader": "SourceFileLoader", "committed": proofs[path][0], "running": proofs[path][1]},
+        }
+        for path in proofs
+    ]
+    return digest, evidence
 
 
 @contextmanager
@@ -219,7 +352,7 @@ def _app_tree(container, path):
             yield _AppTree(archive, members, entries, path)
 
 
-def verify_app_content(bench_path, container_id, mounts, image_id):
+def verify_app_content(bench_path, container_id, mounts, image_id, *, bytecode_evidence=None):
     path = PurePosixPath(bench_path) / "apps"
     _reject_app_mounts(path, mounts)
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
@@ -277,17 +410,7 @@ def verify_app_content(bench_path, container_id, mounts, image_id):
                 path, docker_inspect(["container", "inspect", "--format", "{{json .Mounts}}", created])
             )
             with _app_tree(created, path) as committed, _app_tree(container_id, path) as running:
-                proven = _proven_bytecode_differences(container_id, path, committed, running)
-                expected = {
-                    str(entry): identity
-                    for entry, identity in committed.entries.items()
-                    if entry not in proven
-                }
-                observed = {
-                    str(entry): identity for entry, identity in running.entries.items() if entry not in proven
-                }
-                if observed != expected:
-                    raise ReceiptRefused("Running app files differ from the committed image")
+                digest, evidence = _app_content_evidence(image_id, path, committed, running)
         finally:
             subprocess.run(
                 ["docker", "rm", "-v", reference],
@@ -299,4 +422,6 @@ def verify_app_content(bench_path, container_id, mounts, image_id):
             )
     except (OSError, subprocess.SubprocessError, tarfile.TarError) as error:
         raise ReceiptRefused("Could not compare running app files with the committed image") from error
-    return hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
+    if bytecode_evidence is not None:
+        bytecode_evidence.extend(evidence)
+    return digest

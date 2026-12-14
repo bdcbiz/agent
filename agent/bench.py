@@ -1240,23 +1240,26 @@ class Bench(Base):
 
     @job("Update Bench In Place")
     def update_inplace_guarded(self, request, apps):
-        ledger = ReceiptStore(self.directory)
         entered = False
 
         def preflight():
-            verify_bench_root(self)
             runtime, changed = self._guarded_preflight(request, apps)
             return {**runtime, "changed_apps": [app["app"] for app in changed]}
 
         try:
-            with hold_server_scope(self.server), ledger.update(request, preflight) as receipt:
-                entered = True
-                changed = set(receipt["runtime"]["changed_apps"])
-                self._perform_guarded_update(
-                    request, [app for app in apps if app["app"] in changed], ledger, receipt
-                )
-                if not all(self._guarded_maintenance(request["sites"]).values()):
-                    raise RuntimeError("Site maintenance did not remain in force after the guarded update")
+            with hold_server_scope(self.server):
+                verify_bench_root(self)
+                ledger = ReceiptStore(self.directory)
+                with ledger.update(request, preflight) as receipt:
+                    entered = True
+                    changed = set(receipt["runtime"]["changed_apps"])
+                    self._perform_guarded_update(
+                        request, [app for app in apps if app["app"] in changed], ledger, receipt
+                    )
+                    if not all(self._guarded_maintenance(request["sites"]).values()):
+                        raise RuntimeError(
+                            "Site maintenance did not remain in force after the guarded update"
+                        )
             return {"guarded_outcome": "awaiting_verification"}
         except ReceiptRefused as error:
             if entered:
@@ -1484,10 +1487,9 @@ class Bench(Base):
 
     @job("Guarded Recovery Evidence")
     def guarded_recovery_handoff(self, request):
-        ledger = ReceiptStore(self.directory)
         with hold_server_scope(self.server):
             verify_bench_root(self)
-            return ledger.handoff(
+            return ReceiptStore(self.directory).handoff(
                 request,
                 lambda names: self.validate_inplace_baselines(
                     [self.sites[name] for name in names], request["update_id"]

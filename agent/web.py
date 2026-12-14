@@ -371,6 +371,8 @@ def update_server_config():
     config = request.json
     if not isinstance(config, dict):
         return jsonify({"error": "Invalid config payload; expected a JSON object."}), 400
+    if "benches_directory" in config:
+        raise ReceiptRefused("Use the reserved change-bench-directory operation to change the bench root")
     sanitized_config = {key: value for key, value in config.items() if key not in SENSITIVE_CONFIG_KEYS}
     stripped_keys = set(config.keys()) - set(sanitized_config.keys())
     if stripped_keys:

@@ -1,8 +1,10 @@
+import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from agent.bench import Bench
 from agent.inplace_receipt import ReceiptRefused
@@ -208,6 +210,7 @@ class GuardedStandardMountTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             bench = Mock(spec=Bench)
             bench._verify_guarded_binds.side_effect = Bench._verify_guarded_binds
+            bench._reject_nested_site_mounts.side_effect = Bench._reject_nested_site_mounts
             bench._guarded_mount_sources.side_effect = lambda mounts: Bench._guarded_mount_sources(
                 bench, mounts
             )
@@ -235,3 +238,63 @@ class GuardedStandardMountTests(unittest.TestCase):
                 with self.assertRaises(ReceiptRefused):
                     Bench._verify_guarded_mounts(bench, [], [*mounts, mounts[0]], "fixture")
                 self.assertEqual(3, probe.call_count)
+
+    def test_nested_sites_mount_is_refused_during_preflight_and_refusal_verification(self):
+        from agent.bench import CONTAINER_SITES
+
+        bench = Mock(spec=Bench)
+        bench.name = "fixture"
+        bench.sites_directory = "/fixture/sites"
+        bench._reject_nested_site_mounts.side_effect = Bench._reject_nested_site_mounts
+        for relative in ("a.test", "a.test/site_config.json", "../sites//a.test", "common_site_config.json"):
+            destination = f"{CONTAINER_SITES}/{relative}"
+            primary = {"Destination": CONTAINER_SITES}
+            nested = {"Destination": destination}
+            bench._guarded_mount_sources.return_value = {
+                CONTAINER_SITES: bench.sites_directory,
+                destination: "/fixture/shadow",
+            }
+            inspected = Mock(returncode=0, stdout=f'true "fixture" {json.dumps([primary, nested])}')
+            with self.subTest(destination=destination):
+                with self.assertRaisesRegex(ReceiptRefused, "nested mount"):
+                    Bench._verify_guarded_mounts(bench, [], [primary, nested], "fixture")
+                refused = self.assertRaisesRegex(ReceiptRefused, "nested mount")
+                with patch("agent.bench.subprocess.run", return_value=inspected), refused:
+                    Bench.guarded_site_state(bench, ["a.test"])
+        bench._verify_guarded_binds.assert_not_called()
+        bench._guarded_maintenance.assert_not_called()
+
+    def test_maintenance_is_read_in_container_with_site_override(self):
+        bench = Mock(spec=Bench)
+        bench.sites = {"a.test": None, "b.test": None}
+        python_run = subprocess.run
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "common_site_config.json").write_text('{"maintenance_mode": 1}')
+            for name, content in (("a.test", '{"maintenance_mode": 0}'), ("b.test", "{}")):
+                (root / name).mkdir()
+                (root / name / "site_config.json").write_text(content)
+
+            def run_in_fixture(command, **options):
+                self.assertEqual(command[:5], ["docker", "exec", "--user", "frappe", "--workdir"])
+                return python_run([sys.executable, *command[8:]], cwd=root, **options)
+
+            with patch("agent.bench.subprocess.run", side_effect=run_in_fixture):
+                self.assertEqual(
+                    Bench._guarded_maintenance(bench, ["a.test", "b.test"], "fixture"),
+                    {"a.test": False, "b.test": True},
+                )
+
+
+class GuardedConfigEndpointTests(unittest.TestCase):
+    def test_generic_config_endpoint_leaves_root_to_reserved_operation(self):
+        from agent.web import application
+
+        server = Mock()
+        with patch.object(application, "debug", True), patch("agent.web.Server", return_value=server):
+            client = application.test_client()
+            response = client.post("/server/update-config", json={"benches_directory": "/new/root"})
+            self.assertEqual(response.status_code, 409)
+            server.update_config.assert_not_called()
+            self.assertEqual(client.post("/server/update-config", json={"workers": 4}).status_code, 200)
+            server.update_config.assert_called_once_with({"workers": 4})

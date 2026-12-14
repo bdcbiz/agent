@@ -15,6 +15,7 @@ from functools import partial
 from glob import glob
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path, PurePath
+from posixpath import normpath
 from random import choices
 from textwrap import indent
 from typing import TYPE_CHECKING, TypedDict
@@ -38,6 +39,9 @@ from agent.inplace_recovery import validate as validate_recovery_baseline
 from agent.job import job, step
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
+
+CONTAINER_BENCH = "/home/frappe/frappe-bench"
+CONTAINER_SITES = f"{CONTAINER_BENCH}/sites"
 
 if TYPE_CHECKING:
     from agent.server import Server
@@ -1147,11 +1151,11 @@ class Bench(Base):
             "image_id": local_id,
             "container_id": container_id,
             "mounts": mount_rows,
-            "maintenance": self._guarded_maintenance(request["sites"]),
+            "maintenance": self._guarded_maintenance(request["sites"], container_id),
         }
 
     def _guarded_mount_sources(self, mounts):
-        base = "/home/frappe/frappe-bench"
+        base = CONTAINER_BENCH
         expected = {
             os.path.join(base, "sites"): self.sites_directory,
             os.path.join(base, "logs"): self.logs_directory,
@@ -1168,11 +1172,21 @@ class Bench(Base):
             expected[destination] = source
         return expected
 
+    @staticmethod
+    def _reject_nested_site_mounts(destinations):
+        for destination in destinations:
+            normalized = normpath("/" + destination.lstrip("/"))
+            if normalized.startswith(f"{CONTAINER_SITES}/") or (
+                normalized == CONTAINER_SITES and destination != CONTAINER_SITES
+            ):
+                raise ReceiptRefused("A nested mount can shadow the guarded site configuration")
+
     def _verify_guarded_mounts(self, mounts, mount_rows, container_id):
         actual = {row["Destination"]: row for row in mount_rows}
         if len(actual) != len(mount_rows):
             raise ReceiptRefused("The container mount inventory contains duplicate destinations")
         expected = self._guarded_mount_sources(mounts)
+        self._reject_nested_site_mounts(actual)
         if set(actual) != set(expected):
             raise ReceiptRefused("Bench mount inventory differs from the guarded request")
         self._verify_guarded_binds(expected, actual, container_id)
@@ -1207,15 +1221,60 @@ class Bench(Base):
             if readable.returncode:
                 raise ReceiptRefused("A documented bench mount is unreadable to the application user")
 
-    def _guarded_maintenance(self, names):
-        sites = self.sites
-        if set(names) != set(sites):
+    def _guarded_maintenance(self, names, container_id):
+        if set(names) != set(self.sites):
             raise ReceiptRefused("Guarded maintenance verification needs every site on the bench")
-        common = self.config.get("maintenance_mode", False)
-        return {
-            name: sites[name].config.get("maintenance_mode", common) not in (None, False, 0, "0")
-            for name in names
-        }
+        # Match Frappe's common-then-site configuration precedence in the running
+        # container. Return only booleans, never configuration values or errors.
+        script = """
+import json
+import sys
+from pathlib import Path
+
+def config(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a regular site config")
+    return json.loads(path.read_bytes())
+
+common = config(Path("common_site_config.json"))
+states = {}
+for name in sys.argv[1:]:
+    site = Path(name)
+    if site.is_absolute() or site.name != name or name in (".", "..") or site.is_symlink():
+        raise ValueError("Expected an ordinary site directory")
+    effective = {**common, **config(site / "site_config.json")}
+    states[name] = bool(effective.get("maintenance_mode"))
+print(json.dumps(states))
+"""
+        observed = subprocess.run(
+            [
+                "docker",
+                "exec",
+                "--user",
+                "frappe",
+                "--workdir",
+                CONTAINER_SITES,
+                container_id,
+                f"{CONTAINER_BENCH}/env/bin/python",
+                "-c",
+                script,
+                *names,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            states = json.loads(observed.stdout) if observed.returncode == 0 else None
+        except ValueError:
+            states = None
+        if (
+            not isinstance(states, dict)
+            or states.keys() != set(names)
+            or any(type(value) is not bool for value in states.values())
+        ):
+            raise ReceiptRefused("Could not verify maintenance in the running container")
+        return states
 
     def _guarded_preflight(self, request, apps):
         runtime = self._guarded_runtime(request)
@@ -1260,7 +1319,11 @@ class Bench(Base):
                     self._perform_guarded_update(
                         request, [app for app in apps if app["app"] in changed], ledger, receipt
                     )
-                    if not all(self._guarded_maintenance(request["sites"]).values()):
+                    if not all(
+                        self._guarded_maintenance(
+                            request["sites"], receipt["runtime"]["container_id"]
+                        ).values()
+                    ):
                         raise RuntimeError(
                             "Site maintenance did not remain in force after the guarded update"
                         )
@@ -1291,14 +1354,15 @@ class Bench(Base):
         if running != "true":
             raise ReceiptRefused("The previous container is unavailable for refusal verification")
         mount_rows = json.loads(mount_rows)
-        destination = "/home/frappe/frappe-bench/sites"
+        self._reject_nested_site_mounts(row["Destination"] for row in mount_rows)
+        destination = CONTAINER_SITES
         site_rows = [row for row in mount_rows if row["Destination"] == destination]
         if len(site_rows) != 1:
             raise ReceiptRefused("Cannot verify maintenance without the expected sites bind")
         self._verify_guarded_binds(
             {destination: self.sites_directory}, {destination: site_rows[0]}, json.loads(container_id)
         )
-        return self._guarded_maintenance(names)
+        return self._guarded_maintenance(names, json.loads(container_id))
 
     def finalize_guarded_update(self, request):
         def verify_runtime(record):

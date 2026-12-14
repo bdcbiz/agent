@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import urlparse
 
 import requests
+from peewee import PeeweeException
 
 from agent.app import App
 from agent.base import AgentException, Base
@@ -36,7 +37,7 @@ from agent.inplace_receipt import (
 from agent.inplace_recovery import baseline_path
 from agent.inplace_recovery import start as start_recovery_baseline
 from agent.inplace_recovery import validate as validate_recovery_baseline
-from agent.job import job, step
+from agent.job import JobModel, StepModel, job, step
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
 
@@ -1145,14 +1146,106 @@ class Bench(Base):
             "startup_image_id": image_id,
             "committed_image_id": local_id,
         }
-        if image_id != local_id and self.bench_config.get("guarded_inplace_commit") != verified_commit:
-            raise ReceiptRefused("Guarded update previous image does not match the running image")
-        return {
+        runtime = {
             "image_id": local_id,
             "container_id": container_id,
             "mounts": mount_rows,
-            "maintenance": self._guarded_maintenance(request["sites"], container_id),
         }
+        guarded_commit = self.bench_config.get("guarded_inplace_commit")
+        if image_id != local_id and guarded_commit != verified_commit:
+            if guarded_commit is not None:
+                raise ReceiptRefused("Guarded update previous image does not match the running image")
+            runtime["legacy_commit"] = self._verified_legacy_commit(
+                inspect, request["previous_image"], verified_commit
+            )
+        runtime["maintenance"] = self._guarded_maintenance(request["sites"], container_id)
+        return runtime
+
+    def _verified_legacy_commit(self, inspect, previous_image, identity):
+        """Correlate a pre-receipt commit with this exact live container and image."""
+        refused = "Guarded update previous image does not match the running image"
+        container_id = identity["container_id"]
+        startup_id = identity["startup_image_id"]
+        committed_id = identity["committed_image_id"]
+        if not re.fullmatch(r"[a-f0-9]{64}", container_id) or not re.fullmatch(
+            r"[A-Za-z0-9./:_-]+-inplace-[0-9]+", previous_image
+        ):
+            raise ReceiptRefused(refused)
+
+        # A sibling commit from the same base is insufficient. The completed
+        # Agent step must identify this container and return this immutable ID.
+        try:
+            prior = (
+                StepModel.select(StepModel, JobModel)
+                .join(JobModel)
+                .where(
+                    StepModel.name == "Commit Container Changes",
+                    StepModel.data.contains(container_id[:12]),
+                    JobModel.name == "Update Bench In Place",
+                )
+                .order_by(StepModel.id.desc())
+                .first()
+            )
+            if not prior or prior.status != "Success" or prior.job.status != "Success":
+                raise ReceiptRefused(refused)
+            step_data = json.loads(prior.data or "{}")
+            command = step_data.get("command", "").split()
+            if (
+                len(command) != 4
+                or command[:2] != ["docker", "commit"]
+                or command[2] not in (container_id, container_id[:12])
+                or command[3] != previous_image
+                or step_data.get("output", "").strip() != committed_id
+                or step_data.get("returncode") != 0
+            ):
+                raise ReceiptRefused(refused)
+            parent, layers = inspect(
+                [
+                    "image",
+                    "inspect",
+                    "--format",
+                    '[{{json (index . "Parent")}},{{json .RootFS.Layers}}]',
+                    committed_id,
+                ]
+            )
+            startup_layers = inspect(
+                [
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{json .RootFS.Layers}}",
+                    startup_id,
+                ]
+            )
+            observed = inspect(
+                [
+                    "container",
+                    "inspect",
+                    "--format",
+                    "[{{json .Id}},{{json .Image}},{{json .State.Running}}]",
+                    self.name,
+                ]
+            )
+            resolved = inspect(["image", "inspect", "--format", "{{json .Id}}", previous_image])
+            if (
+                parent != startup_id
+                or not isinstance(layers, list)
+                or not isinstance(startup_layers, list)
+                or len(layers) != len(startup_layers) + 1
+                or layers[:-1] != startup_layers
+                or observed != [container_id, startup_id, True]
+                or resolved != committed_id
+            ):
+                raise ReceiptRefused(refused)
+        except (
+            PeeweeException,
+            subprocess.CalledProcessError,
+            AttributeError,
+            TypeError,
+            ValueError,
+        ) as error:
+            raise ReceiptRefused(refused) from error
+        return {**identity, "agent_job_id": prior.job_id, "commit_step_id": prior.id}
 
     def _guarded_mount_sources(self, mounts):
         base = CONTAINER_BENCH

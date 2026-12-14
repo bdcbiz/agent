@@ -3,11 +3,163 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
+
+from peewee import SqliteDatabase
 
 from agent.bench import Bench
-from agent.inplace_receipt import ReceiptRefused
+from agent.inplace_receipt import ReceiptRefused, ReceiptStore
+from agent.job import JobModel, StepModel
+
+
+class LegacyCommitBaselineTests(unittest.TestCase):
+    container = "9d92d39c85181e19eb3287c2bbb3c3d7f5108a6d73bae9e89157075fb608c603"
+    startup = "sha256:c2c39fb20925d8dce79c0130cd9c9897756158972f41d0cebbae1ddff89e05b6"
+    committed = "sha256:7837e85bc88c7ec552db71d9f264b2aa85f819d78c0bd47895a574213238116b"
+    previous = "registry.almadrasa.ai/press/cp1.almadrasa.internal/bench-0006:edcfe680fj-inplace-51"
+    sites = (
+        "ahmed.almadrasa.ai",
+        "alabrar.almadrasa.ai",
+        "algdydh-2b00523c.almadrasa.ai",
+        "alkamal.almadrasa.ai",
+        "city4u.almadrasa.ai",
+        "ertaqi.almadrasa.ai",
+    )
+
+    def setUp(self):
+        database = SqliteDatabase(":memory:")
+        binding = database.bind_ctx([JobModel, StepModel])
+        binding.__enter__()
+        self.addCleanup(binding.__exit__, None, None, None)
+        self.addCleanup(database.close)
+        database.create_tables([JobModel, StepModel])
+        self.job = JobModel.create(
+            id=8064, name="Update Bench In Place", status="Success", agent_job_id="osnqsf3rc8"
+        )
+        self.data = {
+            "command": f"docker commit {self.container[:12]} {self.previous}",
+            "output": self.committed,
+            "returncode": 0,
+        }
+        self.step = StepModel.create(
+            name="Commit Container Changes",
+            job=self.job,
+            status="Success",
+            data=json.dumps(self.data),
+            start="2026-12-14 15:24:18",
+        )
+        self.bench = Bench.__new__(Bench)
+        self.bench.name = "bench-0006-000005-app2"
+        self.identity = {
+            "container_id": self.container,
+            "startup_image_id": self.startup,
+            "committed_image_id": self.committed,
+        }
+
+    def inspection(self):
+        return [
+            [self.startup, ["base", "commit"]],
+            ["base"],
+            [self.container, self.startup, True],
+            self.committed,
+        ]
+
+    def test_incident_shape_records_legacy_baseline_in_new_receipt(self):
+        payload = {
+            "version": 3,
+            "update_id": "b" * 32,
+            "issued_at": 0,
+            "sites": list(self.sites),
+            "previous_image": self.previous,
+            "image": self.previous[:-2] + "52",
+            "mounts": [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = ReceiptStore(directory)
+            replies = [[self.container, self.startup, True, []], self.committed, *self.inspection()]
+            with ExitStack() as stack:
+                stack.enter_context(patch("agent.inplace_receipt.time.time", return_value=0))
+                stack.enter_context(
+                    patch.object(
+                        Bench,
+                        "bench_config",
+                        new_callable=PropertyMock,
+                        return_value={"single_container": True, "docker_image": self.previous},
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        Bench,
+                        "sites",
+                        new_callable=PropertyMock,
+                        return_value=dict.fromkeys(self.sites),
+                    )
+                )
+                stack.enter_context(patch.object(self.bench, "_verify_guarded_mounts"))
+                stack.enter_context(
+                    patch.object(
+                        self.bench,
+                        "_guarded_maintenance",
+                        return_value=dict.fromkeys(self.sites, False),
+                    )
+                )
+                docker = stack.enter_context(patch("agent.bench.subprocess.run"))
+                docker.side_effect = [Mock(stdout=json.dumps(reply)) for reply in replies]
+                with ledger.update(payload, lambda: self.bench._guarded_runtime(payload)) as receipt:
+                    self.assertEqual(
+                        receipt["runtime"]["legacy_commit"],
+                        {
+                            **self.identity,
+                            "agent_job_id": 8064,
+                            "commit_step_id": self.step.id,
+                        },
+                    )
+                    self.assertEqual(receipt["runtime"]["maintenance"], dict.fromkeys(self.sites, False))
+
+    def test_refuses_missing_history_or_newer_different_commit(self):
+        self.step.delete_instance()
+        inspect = Mock(side_effect=self.inspection())
+        with self.assertRaises(ReceiptRefused):
+            self.bench._verified_legacy_commit(inspect, self.previous, self.identity)
+        inspect.assert_not_called()
+        for ref in [self.previous, self.previous[:-2] + "52"]:
+            StepModel.create(
+                name="Commit Container Changes",
+                job=self.job,
+                status="Success",
+                data=json.dumps({**self.data, "command": f"docker commit {self.container[:12]} {ref}"}),
+                start="2026-12-14 15:24:18",
+            )
+        with self.assertRaises(ReceiptRefused):
+            self.bench._verified_legacy_commit(inspect, self.previous, self.identity)
+        inspect.assert_not_called()
+
+    def test_refuses_changed_parent_layers_container_or_tag(self):
+        for index, value in enumerate(
+            [
+                ["another-parent", ["base", "commit"]],
+                ["another-base"],
+                ["another-container", self.startup, True],
+                self.startup,
+            ]
+        ):
+            with self.subTest(index=index):
+                results = self.inspection()
+                results[index] = value
+                with self.assertRaises(ReceiptRefused):
+                    self.bench._verified_legacy_commit(
+                        Mock(side_effect=results), self.previous, self.identity
+                    )
+
+    def test_refuses_same_parent_commit_without_matching_history_digest(self):
+        proof = Mock(side_effect=self.inspection())
+        self.step.data = json.dumps({**self.data, "output": self.startup})
+        self.step.save()
+        with self.assertRaises(ReceiptRefused):
+            self.bench._verified_legacy_commit(proof, self.previous, self.identity)
+        proof.assert_not_called()
 
 
 class GuardedCheckoutTests(unittest.TestCase):

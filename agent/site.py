@@ -746,6 +746,7 @@ class Site(Base):
     def _inplace_db(self, cli, args, input_file=None, output=subprocess.PIPE):
         command = [
             cli,
+            "--no-defaults",
             "--protocol=tcp",
             "--host",
             self.host,
@@ -781,6 +782,7 @@ class Site(Base):
             with gzip.open(path, "xb") as snapshot:
                 command = [
                     db_dump_cli(),
+                    "--no-defaults",
                     "--protocol=tcp",
                     "--host",
                     self.host,

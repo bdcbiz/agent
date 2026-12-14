@@ -1116,15 +1116,27 @@ class Bench(Base):
             )
             return json.loads(result.stdout)
 
-        mount_rows = inspect(["inspect", "--format", "{{json .Mounts}}", self.name])
+        container_id, image_id, running, mount_rows = inspect(
+            [
+                "container",
+                "inspect",
+                "--format",
+                "[{{json .Id}},{{json .Image}},{{json .State.Running}},{{json .Mounts}}]",
+                self.name,
+            ]
+        )
         self._verify_guarded_mounts(request["mounts"], mount_rows)
-        if not inspect(["inspect", "--format", "{{json .State.Running}}", self.name]):
+        if not running:
             raise ReceiptRefused("Guarded update requires the previous container to be running")
-        image_id = inspect(["inspect", "--format", "{{json .Image}}", self.name])
         local_id = inspect(["image", "inspect", "--format", "{{json .Id}}", request["previous_image"]])
-        if image_id != local_id:
+        verified_commit = {
+            "container_id": container_id,
+            "startup_image_id": image_id,
+            "committed_image_id": local_id,
+        }
+        if image_id != local_id and self.bench_config.get("guarded_inplace_commit") != verified_commit:
             raise ReceiptRefused("Guarded update previous image does not match the running image")
-        return {"image_id": image_id, "mounts": mount_rows}
+        return {"image_id": local_id, "container_id": container_id, "mounts": mount_rows}
 
     def _verify_guarded_mounts(self, mounts, mount_rows):
         actual = {row["Destination"]: row for row in mount_rows}
@@ -1182,7 +1194,7 @@ class Bench(Base):
             self.migrate_sites(request["sites"])
         if should_run["rebuild_frontend"]:
             self.rebuild(apps=[app["app"] for app in apps], is_inplace=True)
-        self.commit_container_changes(request["image"])
+        self.commit_container_changes(request["image"], receipt["runtime"]["container_id"])
         self.restart(web_only=False)
 
     @step("Pull App Changes")
@@ -1311,10 +1323,24 @@ class Bench(Base):
         return site._migrate(skip_search_index, skip_failing_patches)
 
     @step("Commit Container Changes")
-    def commit_container_changes(self, image: str):
-        container_id = self.execute(f'docker ps -aqf "name={self.name}"')["output"]
+    def commit_container_changes(self, image: str, expected_container_id: str):
+        identity = self.execute(
+            f"""docker container inspect --format '[{{{{json .Id}}}},{{{{json .Image}}}}]' {self.name}"""
+        )
+        container_id, startup_image_id = json.loads(identity["output"])
+        if container_id != expected_container_id:
+            raise ReceiptRefused("The guarded update container changed before commit")
         res = self.execute(f"docker commit {container_id} {image}")
-        self._update_config(bench_config={"docker_image": image})
+        self._update_config(
+            bench_config={
+                "docker_image": image,
+                "guarded_inplace_commit": {
+                    "container_id": container_id,
+                    "startup_image_id": startup_image_id,
+                    "committed_image_id": res["output"],
+                },
+            }
+        )
         return res
 
     @job("Recover Update In Place")

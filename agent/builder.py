@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -20,6 +21,13 @@ import jinja2
 import semantic_version as sv
 
 from agent.base import Base
+from agent.build_credentials import (
+    BUILD_PREFIX,
+    GITHUB_URL,
+    git_fetch_environment,
+    validate_clone_urls,
+    wait_for_credentials,
+)
 from agent.build_queue import remote_build_queue
 from agent.build_utils.validations import check_python_syntax, get_package_manager_files
 from agent.exceptions import AgentException, RegistryDownException
@@ -35,7 +43,11 @@ if TYPE_CHECKING:
     Output = Dict[OutputKey, List[str]]
 
 
-class AppInfo(TypedDict):
+class _RuntimeGitAppInfo(TypedDict, total=False):
+    git_app_source: str
+
+
+class AppInfo(_RuntimeGitAppInfo):
     app: str
     url: str
     release: str
@@ -127,19 +139,27 @@ class ContextManager(Base, JobMixin):
         self.output: dict[str, list[str]] = {"pre-build": []}
         self.build_directory = os.path.join(get_builds_directory(), self.group, self.build_name)
 
-    def _run_git_command(self, command: str, cwd: str) -> str:
+    def _run_git_command(self, command: str, cwd: str, *, env=None) -> str:
         """Run a git command in a directory"""
         process = Popen(
             shlex.split(command),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             cwd=cwd,
+            env=env,
             universal_newlines=True,
         )
         output, _ = process.communicate()
         return_code = process.returncode
 
         self.build_failed = return_code != 0
+
+        # The authenticated subprocess can echo request details on failure.
+        # Never expose its output, env, or exception to Agent Job and Step data.
+        if env is not None:
+            if return_code:
+                raise CloneError("Authenticated Git fetch failed")
+            return "Authenticated Git fetch succeeded"
 
         if return_code != 0:
             raise CloneError(f"Git command failed: {command}\nOutput: {output}")
@@ -200,7 +220,7 @@ class ContextManager(Base, JobMixin):
         with open(os.path.join(ssh_dir, "principals"), "w") as f:
             f.write(host["principals"])
 
-    def _clone_repository(self, app_info: AppInfo, clone_dir: str):
+    def _clone_repository(self, app_info: AppInfo, clone_dir: str, token=None):
         """Clone the repository for the given app"""
         source = app_info["source"]
         commit_hash = app_info["hash"]
@@ -209,13 +229,15 @@ class ContextManager(Base, JobMixin):
         if os.path.exists(clone_path):
             return f"git clone {app_info['app']} CACHED\n"
 
+        if app_info.get("git_app_source") and token is None:
+            raise CloneError("Private Git clone requires a runtime credential")
         os.makedirs(clone_path, exist_ok=True)
 
         commands = [
             "git init",
             f"git remote add origin {app_info['url']}",
             "git config credential.helper ''",
-            f"git fetch --depth 1 origin {commit_hash}",
+            f"git fetch --no-write-fetch-head --depth 1 origin {commit_hash}",
             f"git checkout -B {app_info['branch']}",
             f"git checkout {commit_hash}",
         ]
@@ -223,7 +245,14 @@ class ContextManager(Base, JobMixin):
         output = f"git clone {app_info['app']}\n"
         try:
             for command in commands:
-                result = self._run_git_command(command, cwd=clone_path)
+                if token is not None and command.startswith("git fetch "):
+                    env = git_fetch_environment(app_info["url"], token)
+                    try:
+                        result = self._run_git_command(command, cwd=clone_path, env=env)
+                    except OSError:
+                        raise CloneError("Authenticated Git fetch could not start") from None
+                else:
+                    result = self._run_git_command(command, cwd=clone_path)
                 output += result + "\n"
         except CloneError as e:
             cleanup_parital_clones(clone_path)
@@ -234,15 +263,69 @@ class ContextManager(Base, JobMixin):
 
         return output
 
+    def _app_credentials_needed(self, clone_directory):
+        missing = []
+        for app in self.clone_instructions:
+            if not app.get("git_app_source"):
+                continue
+            source = app["source"]
+            if (
+                not re.fullmatch(re.escape(BUILD_PREFIX) + r"[A-Za-z0-9_.-]+", source)
+                or not GITHUB_URL.fullmatch(app["url"])
+                or not re.fullmatch(r"[a-f0-9]{40}", app["hash"])
+            ):
+                raise CloneError("Invalid private clone identity")
+            path = Path(clone_directory) / source / app["hash"][:10]
+            if not path.exists():
+                missing.append(app)
+                continue
+            # A warm cache may be used only for the same clean remote and exact checkout.
+            git_directory = path / ".git"
+            if (
+                path.is_symlink()
+                or git_directory.is_symlink()
+                or (git_directory / "config").is_symlink()
+                or (git_directory / "FETCH_HEAD").exists()
+            ):
+                raise CloneError("Private clone cache must be rebuilt")
+            local_config = subprocess.run(
+                ["git", "config", "--local", "--no-includes", "--name-only", "--list"],
+                cwd=path,
+                capture_output=True,
+                text=True,
+            )
+            expected_keys = {
+                "core.repositoryformatversion",
+                "core.filemode",
+                "core.bare",
+                "core.logallrefupdates",
+                "remote.origin.url",
+                "remote.origin.fetch",
+                "credential.helper",
+            }
+            if local_config.returncode or set(local_config.stdout.splitlines()) - expected_keys:
+                raise CloneError("Private clone cache configuration changed")
+            checks = (
+                ("git rev-parse HEAD", app["hash"]),
+                ("git config --local --get remote.origin.url", app["url"]),
+            )
+            for command, expected in checks:
+                result = subprocess.run(shlex.split(command), cwd=path, capture_output=True, text=True)
+                if result.returncode or result.stdout.strip() != expected:
+                    raise CloneError("Private clone cache identity changed")
+        return missing
+
     @step("Clone Repositories")
     def clone_repositories(self):
         """Clone the apps passed from build instructions"""
         clone_directory = get_clone_directory()
         self.output["pre-build"] = []
 
+        missing = self._app_credentials_needed(clone_directory)
+        credentials = wait_for_credentials(self.job_record.model.id, missing) if missing else {}
         for app_info in self.clone_instructions:
             self.output["pre-build"].append(
-                self._clone_repository(app_info, clone_directory),
+                self._clone_repository(app_info, clone_directory, credentials.pop(app_info["source"], None)),
             )
             self.publish_data(self.output)
 
@@ -534,6 +617,7 @@ class ImageBuilder(Base, JobMixin):
         ssh_keys: dict | None = None,
     ) -> None:
         super().__init__()
+        validate_clone_urls(clone_instructions)
 
         # Image push params
         self.image_repository = image_repository

@@ -204,6 +204,19 @@ def ping_job():
     }
 
 
+@application.route("/builder/git-credentials/<int:job_id>", methods=["GET", "POST"])
+def builder_git_credentials(job_id):
+    from agent.build_credentials import contact_worker
+
+    try:
+        envelope = request.get_json() if request.method == "POST" else None
+        if request.method == "POST" and not isinstance(envelope, dict):
+            return {"message": "Invalid credential envelope"}, 400
+        return contact_worker(job_id, envelope)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"message": "Builder credential rendezvous is not active"}, 404
+
+
 @application.route("/builder/build", methods=["POST"])
 def build_image():
     data = request.json

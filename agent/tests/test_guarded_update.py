@@ -39,6 +39,7 @@ class LegacyCommitBaselineTests(unittest.TestCase):
         self.bench = Bench.__new__(Bench)
         self.bench.name = "bench-legacy-fixture"
         self.bench.directory = "/fixtures/benches/bench-legacy-fixture"
+        self.bench.server = Mock(config={})
         self.data = {
             "directory": self.bench.directory,
             "command": f"docker commit {self.container[:12]} {self.previous}",
@@ -165,6 +166,60 @@ class LegacyCommitBaselineTests(unittest.TestCase):
                 self.assertEqual(runtime["started_at"], self.started_at)
                 self.assertRegex(runtime["app_tree_sha256"], r"^[a-f0-9]{64}$")
                 self.assertEqual(runtime["maintenance"], dict.fromkeys(self.sites, False))
+
+    def test_app_copy_timeout_is_applied_to_both_trees(self):
+        for settings, expected in (
+            ({}, 1500),
+            ({"guarded_app_copy_timeout_seconds": 1650}, 1650),
+            ({"guarded_app_copy_timeout_seconds": 1800}, 1800),
+        ):
+            with self.subTest(settings=settings):
+                self.bench.server.config = settings
+                self.docker.reset_mock()
+                runtime = self.bench._guarded_runtime(self.payload)
+
+                self.assertRegex(runtime["app_tree_sha256"], r"^[a-f0-9]{64}$")
+                copies = [call for call in self.docker.call_args_list if call.args[0][1] == "cp"]
+                self.assertEqual(
+                    [(call.args[0][2].split(":")[0], call.kwargs["timeout"]) for call in copies],
+                    [(self.reference_container, expected), (self.container, expected)],
+                )
+
+    def test_invalid_app_copy_timeout_refuses_before_copying(self):
+        for value in (None, True, "1500", 1500.5, 0, -1, 1801):
+            with self.subTest(value=value):
+                self.bench.server.config = {"guarded_app_copy_timeout_seconds": value}
+                self.docker.reset_mock()
+                with self.assertRaisesRegex(ReceiptRefused, "guarded_app_copy_timeout_seconds"):
+                    self.bench._guarded_runtime(self.payload)
+                self.assertFalse(
+                    any(call.args[0][1] in {"create", "cp"} for call in self.docker.call_args_list)
+                )
+
+    def test_either_app_copy_timeout_refuses_partial_archive_and_removes_reference(self):
+        self.bench.server.config = {"guarded_app_copy_timeout_seconds": 1650}
+        for container in (self.reference_container, self.container):
+            with self.subTest(container=container), tempfile.TemporaryDirectory() as directory:
+
+                def timed_out(args, container=container, **kwargs):
+                    result = self.run_docker(args, **kwargs)
+                    if args[1] == "cp" and args[2].split(":")[0] == container:
+                        # Even a valid-looking archive does not count if Docker timed out.
+                        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                    return result
+
+                self.docker.reset_mock()
+                self.docker.side_effect = timed_out
+                ledger = ReceiptStore(directory)
+                with self.assertRaisesRegex(ReceiptRefused, "copy exceeded 1650 seconds"), ledger.update(
+                    self.payload, lambda: self.bench._guarded_runtime(self.payload)
+                ):
+                    self.fail("A timed-out copy unlocked the update")
+                self.assertFalse(any(Path(directory).rglob(self.payload["update_id"] + ".json")))
+                (created,) = [
+                    call.args[0] for call in self.docker.call_args_list if call.args[0][1] == "create"
+                ]
+                self.assertEqual(self.docker.call_args.args[0], ["docker", "rm", "-v", created[3]])
 
     def test_selects_exact_record_regardless_of_insert_order(self):
         self.add_commit({**self.data, "directory": self.bench.directory + "-other"})

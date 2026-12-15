@@ -27,7 +27,12 @@ from peewee import Case, PeeweeException, fn
 from agent.app import App
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
-from agent.inplace_image import docker_inspect, docker_timestamp, verify_app_content
+from agent.inplace_image import (
+    DEFAULT_APP_COPY_TIMEOUT_SECONDS,
+    docker_inspect,
+    docker_timestamp,
+    verify_app_content,
+)
 from agent.inplace_receipt import (
     ReceiptRefused,
     ReceiptStore,
@@ -1152,6 +1157,9 @@ class Bench(Base):
                 mount_rows,
                 local_id,
                 bytecode_evidence=runtime["accepted_bytecode_differences"],
+                copy_timeout=self.server.config.get(
+                    "guarded_app_copy_timeout_seconds", DEFAULT_APP_COPY_TIMEOUT_SECONDS
+                ),
             )
         if self._inspect_guarded_runtime() != observed or docker_inspect(image_query) != local_id:
             raise ReceiptRefused("The guarded container or previous image changed during verification")

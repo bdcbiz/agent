@@ -16,15 +16,16 @@ from agent.inplace_receipt import ReceiptRefused, ReceiptStore
 from agent.job import JobModel, StepModel
 
 
-def setUpModule():
-    # These existing runtime/recovery tests supply their own bench executor.
-    # The pre-lock mount audit has a separate suite with no audit bypass.
-    audit = patch("agent.inplace_receipt.audit_receipt_mounts")
-    audit.start()
-    unittest.addModuleCleanup(audit.stop)
+class GuardedRuntimeTestCase(unittest.TestCase):
+    def setUp(self):
+        # These tests supply their own bench executor. The pre-lock mount
+        # audit has a separate suite with no audit bypass.
+        audit = patch("agent.inplace_receipt.audit_receipt_mounts")
+        audit.start()
+        self.addCleanup(audit.stop)
 
 
-class LegacyCommitBaselineTests(unittest.TestCase):
+class LegacyCommitBaselineTests(GuardedRuntimeTestCase):
     container = "9d92d39c85181e19eb3287c2bbb3c3d7f5108a6d73bae9e89157075fb608c603"
     reference_container = "a" * 64
     startup = "sha256:c2c39fb20925d8dce79c0130cd9c9897756158972f41d0cebbae1ddff89e05b6"
@@ -35,6 +36,7 @@ class LegacyCommitBaselineTests(unittest.TestCase):
     sites = tuple(f"site-{index}.example.invalid" for index in range(6))
 
     def setUp(self):
+        super().setUp()
         database = SqliteDatabase(":memory:")
         binding = database.bind_ctx([JobModel, StepModel])
         binding.__enter__()
@@ -369,7 +371,7 @@ class LegacyCommitBaselineTests(unittest.TestCase):
         self.legacy.assert_not_called()
 
 
-class GuardedCheckoutTests(unittest.TestCase):
+class GuardedCheckoutTests(GuardedRuntimeTestCase):
     def test_checkout_preserves_local_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
@@ -406,7 +408,7 @@ class GuardedCheckoutTests(unittest.TestCase):
             self.assertEqual("local untracked file", untracked.read_text())
 
 
-class GuardedStepTests(unittest.TestCase):
+class GuardedStepTests(GuardedRuntimeTestCase):
     def test_preflight_records_live_checkpoints_and_final_duration(self):
         database = SqliteDatabase(":memory:")
         self.addCleanup(database.close)
@@ -470,8 +472,9 @@ class GuardedStepTests(unittest.TestCase):
         self.assertIsNone(fixture.step_record)
 
 
-class GuardedReceiptLifecycleTests(unittest.TestCase):
+class GuardedReceiptLifecycleTests(GuardedRuntimeTestCase):
     def setUp(self):
+        super().setUp()
         import time
         import uuid
 
@@ -554,7 +557,7 @@ class GuardedReceiptLifecycleTests(unittest.TestCase):
             self.store.finalize(self.request, Mock(), Mock())
 
 
-class GuardedWriteReservationTests(unittest.TestCase):
+class GuardedWriteReservationTests(GuardedRuntimeTestCase):
     def test_server_scope_and_direct_sql_wait_for_verified_release(self):
         from types import SimpleNamespace
 
@@ -596,7 +599,7 @@ class GuardedWriteReservationTests(unittest.TestCase):
             site._run_sql_query.assert_called_once_with("select 1", False, False)
 
 
-class GuardedStandardMountTests(unittest.TestCase):
+class GuardedStandardMountTests(GuardedRuntimeTestCase):
     def test_standard_sites_bind_must_match_host_state(self):
         from unittest.mock import patch
 
@@ -734,7 +737,7 @@ db = SimpleNamespace(sql=lambda query: [("fixture", "fixture-db", 3306, 1)])
                     )
 
 
-class GuardedConfigEndpointTests(unittest.TestCase):
+class GuardedConfigEndpointTests(GuardedRuntimeTestCase):
     def test_generic_config_endpoint_leaves_root_to_reserved_operation(self):
         from agent.web import application
 

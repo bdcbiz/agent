@@ -21,14 +21,14 @@ APP_FILE = "/bench/apps/revision.py"
 SITE = "portal.test"
 
 
-def docker(*args, data=None):
+def docker(*args, data=None, timeout=60):
     return subprocess.run(
-        ["docker", *args], input=data, stdout=subprocess.PIPE, check=True, timeout=60
+        ["docker", *args], input=data, stdout=subprocess.PIPE, check=True, timeout=timeout
     ).stdout
 
 
-def output(*args):
-    return docker(*args).decode().strip()
+def output(*args, **options):
+    return docker(*args, **options).decode().strip()
 
 
 def remove(kind, name):
@@ -37,8 +37,22 @@ def remove(kind, name):
 
 
 def container(stack, *args):
-    identifier = output("run", "-d", "--pull", "never", "--network", "none", "--log-driver", "none", *args)
-    stack.callback(remove, "container", identifier)
+    name = "review37-" + uuid.uuid4().hex
+    stack.callback(remove, "container", name)
+    identifier = output(
+        "create",
+        "--name",
+        name,
+        "--pull",
+        "never",
+        "--network",
+        "none",
+        "--log-driver",
+        "none",
+        *args,
+        timeout=240,
+    )
+    docker("start", identifier, timeout=240)
     return identifier
 
 
@@ -179,15 +193,17 @@ def assert_reserved(receipt):
 
 
 def rehearse(root, stack):
+    print("Preparing pinned local application image", flush=True)
     seed = app(stack, PYTHON_IMAGE)
     set_revision(seed, "previous")
     tag = "review37-previous:" + uuid.uuid4().hex
-    image = output("commit", seed, tag)
+    image = output("commit", seed, tag, timeout=240)
     stack.callback(remove, "image", tag)
     if output("image", "inspect", "--format", "{{.Id}}", tag) != image:
         raise RuntimeError("Fixture image could not be pinned")
     running = app(stack, image)
 
+    print("Preparing the original MariaDB fixture", flush=True)
     database = mariadb(stack)
     sql(
         database,
@@ -220,9 +236,11 @@ def rehearse(root, stack):
 
     handoff = receipt.handoff(request, snapshots)
     (receipt.root / "app-image-proof").unlink()
+    print("Warm receipt recorded and live drift refused", flush=True)
     restored_app = app(stack, handoff["runtime"]["image_id"])
     verify_rollback_app_content(APP_ROOT, restored_app, handoff["runtime"])
 
+    print("Pinned app proof matched; restoring into independent MariaDB", flush=True)
     restored_db = restore_mariadb(root, stack, snapshot, handoff)
     assert_reserved(receipt)
 

@@ -2,22 +2,27 @@
 
 import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import tarfile
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
 from posixpath import normpath
+from threading import Event, Timer
 
 from agent.inplace_receipt import ReceiptRefused, sha256_stream
 
 MAX_BYTECODE_PROOF_BYTES = 8 * 1024 * 1024
 DEFAULT_APP_COPY_TIMEOUT_SECONDS = 1500
 MAX_APP_COPY_TIMEOUT_SECONDS = 1800
+# Bump when the archive, mount, or entry-identity proof changes.
+APP_TREE_PROOF_VERSION = 1
 
 
 def docker_inspect(args):
@@ -310,15 +315,14 @@ def _proven_bytecode_differences(image_id, root, committed, running):
     return dict(zip(differences, results))
 
 
-def _app_content_evidence(image_id, root, committed, running):
+def _app_content_evidence(image_id, root, committed, running, digest=None):
     proofs = _proven_bytecode_differences(image_id, root, committed, running)
     if committed.entries.keys() != running.entries.keys() or any(
         running.entries[entry] != identity and entry not in proofs
         for entry, identity in committed.entries.items()
     ):
         raise ReceiptRefused("Running app files differ from the committed image")
-    entries = {str(entry): identity for entry, identity in committed.entries.items()}
-    digest = hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+    digest = digest or _app_tree_digest(committed)
     evidence = [
         {
             "path": str(path),
@@ -331,10 +335,71 @@ def _app_content_evidence(image_id, root, committed, running):
     return digest, evidence
 
 
-@contextmanager
-def _app_tree(container, path, copy_timeout):
+def _app_tree_digest(tree):
+    entries = {str(entry): identity for entry, identity in tree.entries.items()}
+    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+
+
+def _read_image_proof(directory, key):
+    if directory is None:
+        return None
+    try:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            return None
+        cache = directory / "app-image-proof"
+        with os.fdopen(os.open(cache, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                return None
+            record = json.loads(stream.read(4096))
+        if record["key"] == key and re.fullmatch(r"[a-f0-9]{64}", record["digest"]):
+            return record["digest"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _save_image_proof(directory, key, digest):
+    if directory is None:
+        return
+    staged = None
+    try:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            return
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
+            staged = Path(stream.name)
+            json.dump({"key": key, "digest": digest}, stream)
+        staged.replace(directory / "app-image-proof")
+    except OSError:
+        # Losing the cache only costs a fresh scan on a later update.
+        pass
+    finally:
+        if staged is not None:
+            with suppress(OSError):
+                staged.unlink(missing_ok=True)
+
+
+def _read_app_tree(archive, path):
     entries = {}
     members = {}
+    root = PurePosixPath(path.name)
+    for member in archive:
+        entry = PurePosixPath(member.name)
+        if entry.is_absolute() or ".." in entry.parts or entry in entries:
+            raise ReceiptRefused("Invalid path in the committed app tree")
+        if entry != root and root not in entry.parents:
+            raise ReceiptRefused("Unexpected path outside the committed app tree")
+        members[entry] = member
+        entries[entry] = _entry_identity(archive, member, entry, path)
+    if root not in members or not members[root].isdir():
+        raise ReceiptRefused("The app tree is not a directory")
+    return _AppTree(archive, members, entries, path)
+
+
+@contextmanager
+def _app_tree(container, path, copy_timeout):
     with tempfile.TemporaryFile() as output:
         try:
             subprocess.run(
@@ -348,18 +413,38 @@ def _app_tree(container, path, copy_timeout):
             raise ReceiptRefused(f"Guarded app tree copy exceeded {copy_timeout} seconds") from error
         output.seek(0)
         with tarfile.open(fileobj=output, mode="r:") as archive:
-            root = PurePosixPath(path.name)
-            for member in archive:
-                entry = PurePosixPath(member.name)
-                if entry.is_absolute() or ".." in entry.parts or entry in entries:
-                    raise ReceiptRefused("Invalid path in the committed app tree")
-                if entry != root and root not in entry.parents:
-                    raise ReceiptRefused("Unexpected path outside the committed app tree")
-                members[entry] = member
-                entries[entry] = _entry_identity(archive, member, entry, path)
-            if root not in members or not members[root].isdir():
-                raise ReceiptRefused("The app tree is not a directory")
-            yield _AppTree(archive, members, entries, path)
+            yield _read_app_tree(archive, path)
+
+
+@contextmanager
+def _docker_app_stream(container, path, copy_timeout):
+    # The warm path only needs hashes and metadata. Stream those directly
+    # without writing a second copy of the live tree to disk.
+    command = ["docker", "cp", f"{container}:{path}", "-"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        timed_out = Event()
+
+        def expire():
+            timed_out.set()
+            process.kill()
+
+        watchdog = Timer(copy_timeout, expire)
+        watchdog.start()
+        try:
+            with tarfile.open(fileobj=process.stdout, mode="r|", bufsize=1024 * 1024) as archive:
+                yield archive
+            # Drain any Docker tar padding before checking the exit code.
+            while process.stdout.read(1024 * 1024):
+                pass
+            if process.wait() and not timed_out.is_set():
+                raise subprocess.CalledProcessError(process.returncode, command)
+        finally:
+            watchdog.cancel()
+            if process.poll() is None:
+                process.kill()
+            watchdog.join()
+            if timed_out.is_set():
+                raise ReceiptRefused(f"Guarded app tree copy exceeded {copy_timeout} seconds")
 
 
 def verify_app_content(
@@ -370,6 +455,8 @@ def verify_app_content(
     *,
     bytecode_evidence=None,
     copy_timeout=DEFAULT_APP_COPY_TIMEOUT_SECONDS,
+    cache_directory=None,
+    progress=None,
 ):
     if type(copy_timeout) is not int or not 1 <= copy_timeout <= MAX_APP_COPY_TIMEOUT_SECONDS:
         raise ReceiptRefused(
@@ -380,7 +467,8 @@ def verify_app_content(
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
         raise ReceiptRefused("Expected an immutable image ID for the committed app tree")
 
-    reference = "guarded-app-proof-" + uuid.uuid4().hex
+    key = [image_id, APP_TREE_PROOF_VERSION, str(path)]
+    report = progress or (lambda message: None)
     try:
         tmpfs = docker_inspect(
             ["container", "inspect", "--format", "{{json .HostConfig.Tmpfs}}", container_id]
@@ -402,50 +490,71 @@ def verify_app_content(
             timeout=30,
             check=True,
         )
-        created = None
-        try:
-            created = subprocess.run(
-                [
-                    "docker",
-                    "create",
-                    "--name",
-                    reference,
-                    "--label",
-                    f"com.frappe.agent.inplace-proof.for={container_id}",
-                    "--network",
-                    "none",
-                    "--pull",
-                    "never",
-                    "--entrypoint",
-                    "/bin/false",
-                    image_id,
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=60,
-                check=True,
-            ).stdout.strip()
-            if not re.fullmatch(r"[a-f0-9]{64}", created):
-                raise ReceiptRefused("Could not identify the app image inspection container")
-            _reject_app_mounts(
-                path, docker_inspect(["container", "inspect", "--format", "{{json .Mounts}}", created])
-            )
-            with _app_tree(created, path, copy_timeout) as committed, _app_tree(
-                container_id, path, copy_timeout
-            ) as running:
-                digest, evidence = _app_content_evidence(image_id, path, committed, running)
-        finally:
-            subprocess.run(
-                ["docker", "rm", "-v", reference],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=60,
-                # A failed create may never have materialized the container.
-                check=bool(created),
-            )
+        cached_digest = _read_image_proof(cache_directory, key)
+        if cached_digest is not None:
+            report("Checking live application files against the saved image cache")
+            with _docker_app_stream(container_id, path, copy_timeout) as archive:
+                live_digest = _app_tree_digest(_read_app_tree(archive, path))
+            if live_digest == cached_digest:
+                report("Saved image proof cache hit")
+                return cached_digest
+
+        # A different live digest may still be valid bytecode drift. Retake
+        # the live snapshot after reading the image, as in the uncached proof.
+        report("Checking saved image files")
+        with _saved_app_tree(container_id, path, image_id, copy_timeout) as committed:
+            digest = _app_tree_digest(committed)
+            _save_image_proof(cache_directory, key, digest)
+            report("Checking live application files")
+            with _app_tree(container_id, path, copy_timeout) as running:
+                digest, evidence = _app_content_evidence(image_id, path, committed, running, digest)
     except (OSError, subprocess.SubprocessError, tarfile.TarError) as error:
         raise ReceiptRefused("Could not compare running app files with the committed image") from error
     if bytecode_evidence is not None:
         bytecode_evidence.extend(evidence)
     return digest
+
+
+@contextmanager
+def _saved_app_tree(container_id, path, image_id, copy_timeout):
+    reference = "guarded-app-proof-" + uuid.uuid4().hex
+    created = None
+    try:
+        created = subprocess.run(
+            [
+                "docker",
+                "create",
+                "--name",
+                reference,
+                "--label",
+                f"com.frappe.agent.inplace-proof.for={container_id}",
+                "--network",
+                "none",
+                "--pull",
+                "never",
+                "--entrypoint",
+                "/bin/false",
+                image_id,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout.strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", created):
+            raise ReceiptRefused("Could not identify the app image inspection container")
+        _reject_app_mounts(
+            path, docker_inspect(["container", "inspect", "--format", "{{json .Mounts}}", created])
+        )
+        with _app_tree(created, path, copy_timeout) as committed:
+            yield committed
+    finally:
+        subprocess.run(
+            ["docker", "rm", "-v", reference],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            # A failed create may never have materialized the container.
+            check=bool(created),
+        )

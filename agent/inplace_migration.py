@@ -1,0 +1,108 @@
+"""Read-only migration decision, executed with the guarded bench's Python."""
+
+import json
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path, PurePosixPath
+
+
+def is_sync_path(path, modules, importable, app_rooted=(), modern=False):
+    """Paths are relative to the Frappe app package, including deletions."""
+    parts = PurePosixPath(path).parts
+    if parts in {("hooks.py",), ("patches.txt",), ("modules.txt",)}:
+        return True
+    if not parts or not parts[-1].endswith(".json"):
+        return False
+    if len(parts) == 2 and parts[0] == "fixtures":
+        return True
+    if len(parts) == 3 and parts[0] in app_rooted and parts[2] == f"{parts[1]}.json":
+        return True
+    if modern and parts[0] == "desktop_icon":
+        return True
+    if parts[0] not in modules:
+        return False
+
+    return _is_module_sync_path(parts[0], parts[1:], importable, modern)
+
+
+def _is_module_sync_path(module, relative, importable, modern):
+    if len(relative) == 3:
+        folder, name, filename = relative
+        dashboard_types = {"dashboard_chart", "number_card", f"{module}_dashboard"}
+        if folder in importable or folder in dashboard_types:
+            return filename == f"{name}.json"
+    if len(relative) == 2:
+        if relative[0] == "custom":
+            return True
+        if modern and relative[0] == "doctype_settings_map":
+            return True
+    return (
+        modern
+        and len(relative) == 4
+        and relative[0] == "doctype"
+        and relative[2] in {"kanban_board", "list_filter"}
+    )
+
+
+def _sync_changes(frappe, sync, diff, apps_root, modern):
+    importable = {folder for _, folder in sync.IMPORTABLE_DOCTYPES}
+    app_rooted = {folder for _, folder in getattr(sync, "APP_ROOTED_DOCTYPES", ())}
+    if modern:
+        importable.update(frappe.scrub(name) for name in frappe.get_hooks("importable_doctypes"))
+    for app, files in diff.items():
+        # Frappe itself includes framework schema, patch and sync implementation.
+        if app == "frappe":
+            return True
+        app_root = apps_root / app
+        package = Path(frappe.get_app_path(app)).resolve().relative_to(app_root)
+        modules = {frappe.scrub(name) for name in frappe.get_module_list(app)}
+        for file in files:
+            path = PurePosixPath(file)
+            if package in path.parents and is_sync_path(
+                path.relative_to(package), modules, importable, app_rooted, modern
+            ):
+                return True
+    return False
+
+
+def _pending_patches(frappe, handler):
+    expected = {
+        patch for phase in handler.PatchType for patch in handler.get_all_patches(patch_type=phase) if patch
+    }
+    applied = set(frappe.get_all("Patch Log", filters={"skipped": 0}, pluck="patch"))
+    return bool(expected - applied)
+
+
+def check(sites, diff):
+    import frappe
+    from frappe.model import sync
+    from frappe.modules import patch_handler
+
+    major = int(frappe.__version__.split(".", 1)[0])
+    if major not in {15, 16}:
+        return "unavailable"
+
+    apps_root = Path.cwd().parent / "apps"
+    for site in sites:
+        try:
+            frappe.init(site=site)
+            frappe.connect(set_admin_as_user=False)
+            frappe.flags.read_only = True
+            if frappe.db.db_type == "postgres":
+                frappe.db.sql("SET TRANSACTION READ ONLY")
+            else:
+                frappe.db.sql("START TRANSACTION READ ONLY")
+            if _sync_changes(frappe, sync, diff, apps_root, major == 16):
+                return "sync_input_changed"
+            if _pending_patches(frappe, patch_handler):
+                return "pending_patches"
+        finally:
+            frappe.destroy()
+    return "clean"
+
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin)
+    with redirect_stdout(sys.stderr):
+        result = check(**request)
+    print(json.dumps(result))

@@ -394,6 +394,39 @@ class GuardedCheckoutTests(unittest.TestCase):
 
 
 class GuardedStepTests(unittest.TestCase):
+    def test_preflight_records_live_checkpoints_and_final_duration(self):
+        database = SqliteDatabase(":memory:")
+        self.addCleanup(database.close)
+        with database.bind_ctx([JobModel, StepModel]):
+            database.create_tables([JobModel, StepModel])
+            job = JobModel.create(name="Update Bench In Place", status="Running")
+            bench = Bench.__new__(Bench)
+            bench.server = Mock(job_record=Mock(model=job), step_record=None)
+            runtime = {"container_id": "pinned"}
+
+            def inspect(request, *, cache_directory, progress):
+                progress("Checking live application files")
+                row = StepModel.get()
+                self.assertEqual(row.name, "Guarded Preflight")
+                self.assertEqual(row.status, "Running")
+                self.assertIn("Checking live application files", json.loads(row.data)["output"])
+                return runtime
+
+            with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                stack.enter_context(patch.object(bench, "_guarded_runtime", side_effect=inspect))
+                stack.enter_context(patch.object(bench, "_guarded_maintenance"))
+                stack.enter_context(patch.object(bench, "_guarded_backup_targets", return_value={}))
+                stack.enter_context(patch.object(Bench, "sites", new_callable=PropertyMock, return_value={}))
+                bench.sites_directory = directory
+                verified = {}
+                bench._guarded_preflight({"sites": []}, [], Path(directory), verified)
+
+            row = StepModel.get()
+            self.assertEqual(row.status, "Success")
+            self.assertIsNotNone(row.duration)
+            self.assertIn("Guarded preflight complete", json.loads(row.data)["output"])
+            self.assertEqual(verified, {**runtime, "changed_apps": []})
+
     def test_nested_step_restores_the_parent_record(self):
         from unittest.mock import patch
 

@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path, PurePosixPath
 from unittest.mock import Mock, patch
 
@@ -105,6 +107,15 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
         state["staged"] = Path(mount.split(",")[1].split("=", 1)[1])
         return Mock(stdout=PROOF_CONTAINER + "\n")
 
+    @staticmethod
+    @contextmanager
+    def stream(copy, container, path, _timeout):
+        with io.BytesIO() as output:
+            copy(["docker", "cp", f"{container}:{path}", "-"], stdout=output)
+            output.seek(0)
+            with tarfile.open(fileobj=output, mode="r|") as archive:
+                yield archive
+
     def verify(
         self,
         committed,
@@ -116,8 +127,12 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
         verifier_image=IMAGE,
         verifier_writable=False,
         snapshot_competitor=False,
+        cache_directory=None,
+        progress=None,
+        copied=None,
     ):
         state = {}
+        copied = [] if copied is None else copied
 
         def inspect(command):
             if command[-1] != PROOF_CONTAINER:
@@ -152,6 +167,7 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
 
         def copy(command, **kwargs):
             container = command[2].split(":", 1)[0]
+            copied.append(container)
             files = {IMAGE_CONTAINER: committed, container_id: running}[container]
             self.archive(kwargs["stdout"], files, links or {})
 
@@ -172,8 +188,62 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
         def docker(command, **kwargs):
             return handlers[command[1]](command, **kwargs)
 
-        with patch("agent.inplace_image.subprocess.run", side_effect=docker):
-            return verify_app_content(str(BENCH), container_id, [], IMAGE, bytecode_evidence=evidence)
+        with patch("agent.inplace_image.subprocess.run", side_effect=docker), patch(
+            "agent.inplace_image._docker_app_stream", side_effect=partial(self.stream, copy)
+        ):
+            return verify_app_content(
+                str(BENCH),
+                container_id,
+                [],
+                IMAGE,
+                bytecode_evidence=evidence,
+                cache_directory=cache_directory,
+                progress=progress,
+            )
+
+    def test_warm_saved_image_still_copies_live_files(self):
+        source = {SOURCE_PATH: self.source}
+        copied = []
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            cold = self.verify(source, source, cache_directory=cache, copied=copied)
+            self.assertEqual(copied, [IMAGE_CONTAINER, LIVE_CONTAINER])
+            copied.clear()
+            progress = []
+            warm = self.verify(source, source, cache_directory=cache, copied=copied, progress=progress.append)
+            self.assertEqual(warm, cold)
+            self.assertEqual(copied, [LIVE_CONTAINER])
+            self.assertIn("Saved image proof cache hit", progress)
+            changed = {SOURCE_PATH: self.stale_source}
+            with self.assertRaisesRegex(ReceiptRefused, "Running app files differ"):
+                self.verify(source, changed, cache_directory=cache)
+
+    def test_cache_key_changes_and_corruption_take_the_full_path(self):
+        source = {SOURCE_PATH: self.source}
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            self.verify(source, source, cache_directory=cache)
+            record = cache / "app-image-proof"
+            original = json.loads(record.read_text())
+            other_key = {"key": ["sha256:" + "9" * 64, *original["key"][1:]], "digest": original["digest"]}
+            cases = [("{invalid", 1), (json.dumps(other_key), 1), (json.dumps(original), 99)]
+            for data, proof_version in cases:
+                with self.subTest(data=data, proof_version=proof_version):
+                    record.write_text(data)
+                    copied = []
+                    with patch("agent.inplace_image.APP_TREE_PROOF_VERSION", proof_version):
+                        self.verify(source, source, cache_directory=cache, copied=copied)
+                    self.assertIn(IMAGE_CONTAINER, copied)
+
+    def test_cached_digest_preserves_the_bytecode_comparison(self):
+        base = {SOURCE_PATH: self.source, self.cache: self.stale}
+        live = {**base, self.cache: self.fresh}
+        evidence = []
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            digest = self.verify(base, base, cache_directory=cache)
+            self.assertEqual(self.verify(base, live, cache_directory=cache, evidence=evidence), digest)
+        self.assertEqual(len(evidence), 1)
 
     def test_accepts_portal_stale_committed_cache_and_recompiled_running_cache(self):
         source = {SOURCE_PATH: self.source}

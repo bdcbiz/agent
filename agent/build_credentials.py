@@ -151,7 +151,11 @@ def wait_for_credentials(job_id, instructions, *, timeout=240):
             server.listen(4)
             while (remaining := deadline - time.monotonic()) > 0:
                 server.settimeout(remaining)
-                with server.accept()[0] as connection:
+                try:
+                    connection, _ = server.accept()
+                except socket.timeout:
+                    break
+                with connection:
                     connection.settimeout(min(5, remaining))
                     try:
                         message = _transfer(connection)

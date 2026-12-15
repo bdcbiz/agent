@@ -5,21 +5,19 @@ import fcntl
 import json
 import os
 import re
-import tempfile
+import stat
 import time
-from contextlib import ExitStack, contextmanager
+import uuid
+from contextlib import ExitStack, contextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
 
-from filelock import FileLock, Timeout
+from agent.exceptions import ReceiptRefused
+from agent.inplace_mounts import audit_receipt_mounts, canonical_receipt_path
 
 VERSION = 3
 MAX_AGE = 4 * 60 * 60
 MAX_CLOCK_SKEW = 30
-
-
-class ReceiptRefused(RuntimeError):
-    pass
 
 
 def _valid_id(value):
@@ -105,57 +103,156 @@ def site_digests(directory, tables):
     }
 
 
+@contextmanager
+def _open_directory(path):
+    # Open each component relative to the previous pinned directory; reject
+    # a parent symlink even if it was swapped in after canonicalization.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open("/", flags)
+    try:
+        for component in path.parts[1:]:
+            try:
+                child = os.open(component, flags, dir_fd=descriptor)
+            except OSError as error:
+                raise ReceiptRefused("Could not open a canonical guarded directory") from error
+            os.close(descriptor)
+            descriptor = child
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _open_receipt_directory(bench, name):
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=bench)
+    except OSError as error:
+        raise ReceiptRefused("Could not open the guarded receipt directory") from error
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ReceiptRefused("Guarded receipt directory is not private")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _receipt_file(info):
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and not info.st_mode & 0o022
+        and info.st_nlink == 1
+    )
+
+
 class ReceiptStore:
     def __init__(self, bench_dir):
-        self.root = Path(bench_dir) / ".inplace-receipts-v2"
-        if self.root.is_symlink():
-            raise ReceiptRefused("Guarded update receipt directory is a symlink")
-        self.root.mkdir(mode=0o700, exist_ok=True)
+        self.root = canonical_receipt_path(Path(bench_dir) / ".inplace-receipts-v2")
+        self._directory_fd = None
 
     @contextmanager
     def lock(self):
+        # This is a required control for receipts, even with no image proof
+        # cache or with a cache that is unavailable.
+        audit_receipt_mounts(self.root)
+        with _open_directory(self.root.parent) as bench:
+            with suppress(FileExistsError):
+                os.mkdir(self.root.name, mode=0o700, dir_fd=bench)
+            with _open_receipt_directory(bench, self.root.name) as directory:
+                self._directory_fd = directory
+                try:
+                    self._verify_directory()
+                    try:
+                        descriptor = os.open(
+                            ".bench.lock",
+                            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                            0o600,
+                            dir_fd=directory,
+                        )
+                    except OSError as error:
+                        raise ReceiptRefused("Could not open the guarded bench lock") from error
+                    try:
+                        if not _receipt_file(os.fstat(descriptor)):
+                            raise ReceiptRefused("Guarded bench lock is not a private regular file")
+                        try:
+                            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError as error:
+                            raise ReceiptRefused("Another guarded bench operation holds the lock") from error
+                        os.fchmod(descriptor, 0o600)
+                        yield
+                    finally:
+                        os.close(descriptor)
+                finally:
+                    self._directory_fd = None
+
+    def _verify_directory(self):
         try:
-            with FileLock(str(self.root / ".bench.lock"), timeout=0):
-                yield
-        except Timeout as error:
-            raise ReceiptRefused("Another guarded bench operation holds the lock") from error
+            current = canonical_receipt_path(self.root).lstat()
+            pinned = os.fstat(self._directory_fd)
+            if (
+                (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino)
+                or current.st_uid != os.geteuid()
+                or stat.S_IMODE(current.st_mode) != 0o700
+            ):
+                raise ReceiptRefused("Guarded receipt directory changed during the operation")
+        except (OSError, TypeError) as error:
+            raise ReceiptRefused("Could not verify the guarded receipt directory") from error
+
+    def _locked_directory(self):
+        if self._directory_fd is None:
+            raise ReceiptRefused("Guarded receipt access requires the bench lock")
+        return self._directory_fd
 
     def _path(self, update_id):
-        return self.root / (_valid_id(update_id) + ".json")
+        return _valid_id(update_id) + ".json"
+
+    def _exists(self, path):
+        try:
+            os.stat(path, dir_fd=self._locked_directory(), follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
 
     def _write(self, record):
+        self._verify_directory()
+        audit_receipt_mounts(self.root)
+        self._verify_directory()
+        directory = self._directory_fd
         destination = self._path(record["request"]["update_id"])
-        with tempfile.NamedTemporaryFile(mode="w", dir=self.root, delete=False) as stream:
-            staged = Path(stream.name)
-            json.dump(record, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
+        staged = "receipt-" + uuid.uuid4().hex + ".tmp"
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
         try:
-            staged.replace(destination)
-        finally:
-            staged.unlink(missing_ok=True)
-        directory = os.open(self.root, os.O_RDONLY)
-        try:
+            with os.fdopen(fd, "w") as stream:
+                json.dump(record, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(staged, destination, src_dir_fd=directory, dst_dir_fd=directory)
             os.fsync(directory)
         finally:
-            os.close(directory)
+            with suppress(FileNotFoundError):
+                os.unlink(staged, dir_fd=directory)
 
     def _read(self, path):
-        if path.is_symlink() or not path.is_file():
-            raise ReceiptRefused("Guarded update receipt is unavailable")
         try:
-            return json.loads(path.read_bytes())
+            descriptor = os.open(
+                path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._locked_directory()
+            )
+            with os.fdopen(descriptor, "rb") as stream:
+                if not _receipt_file(os.fstat(stream.fileno())):
+                    raise ReceiptRefused("Guarded update receipt is not a private regular file")
+                return json.load(stream)
         except (OSError, ValueError) as error:
             raise ReceiptRefused("Guarded update receipt is unreadable") from error
 
     def ensure_unreserved(self):
-        for path in self.root.glob("*.json"):
-            if self._read(path)["phase"] != "finished":
+        for path in os.listdir(self._locked_directory()):
+            if path.endswith(".json") and self._read(path)["phase"] != "finished":
                 raise ReceiptRefused("An earlier guarded update still requires reconciliation")
 
     def _begin(self, payload, runtime):
         validate_request(payload)
-        if self._path(payload["update_id"]).exists():
+        if self._exists(self._path(payload["update_id"])):
             raise ReceiptRefused("Guarded update request was already used")
         self.ensure_unreserved()
         record = {"request": copy.deepcopy(payload), "runtime": runtime(), "phase": "started"}
@@ -204,7 +301,7 @@ class ReceiptStore:
         with self.lock():
             validate_request(payload, check_age=False)
             path = self._path(payload["update_id"])
-            if not path.exists():
+            if not self._exists(path):
                 # The Agent refused before any mutation. Observe only.
                 self.ensure_unreserved()
                 return {"maintenance": verify_runtime(None), "outcome": "refused"}
@@ -223,9 +320,20 @@ class ReceiptStore:
 
 
 @contextmanager
+def guarded_receipt_store(bench):
+    """Check the guarded path before either the server or bench lock is opened."""
+    verify_bench_root(bench)
+    ledger = ReceiptStore(bench.directory)
+    audit_receipt_mounts(ledger.root)
+    with hold_server_scope(bench.server):
+        verify_bench_root(bench)
+        yield ledger
+
+
+@contextmanager
 def hold_server_scope(server, *, exclusive=False):
     """Serialize global writers against guarded and ordinary bench operations."""
-    path = Path(server.directory) / ".guarded-bench-writes.lock"
+    path = canonical_receipt_path(Path(server.directory) / ".guarded-bench-writes.lock")
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
@@ -264,9 +372,11 @@ def hold_bench_write(bench):
 
 
 def verify_bench_root(bench):
-    if Path(bench.directory).parent.resolve() != Path(bench.server.config["benches_directory"]).resolve():
+    directory = canonical_receipt_path(bench.directory)
+    root = canonical_receipt_path(bench.server.config["benches_directory"])
+    if directory.parent != root:
         raise ReceiptRefused("The server bench directory changed before this operation")
-    if not Path(bench.directory).is_dir():
+    if not directory.is_dir():
         raise ReceiptRefused("The bench directory is unavailable")
 
 

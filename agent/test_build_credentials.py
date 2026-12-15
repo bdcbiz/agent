@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from agent import build_credentials
 from agent.build_credentials import BUILD_PREFIX, git_fetch_environment, validate_clone_urls
@@ -60,6 +60,17 @@ class TestRuntimeGitCredentials(unittest.TestCase):
             self.assertTrue(path.is_socket())
             with self.assertRaises(OSError):
                 os.fstat(descriptor)
+
+    def test_python38_socket_timeout_uses_the_build_timeout_contract(self):
+        class LegacySocketTimeout(OSError):
+            pass
+
+        listener = MagicMock()
+        listener.accept.side_effect = LegacySocketTimeout("timed out")
+        with patch.object(build_credentials, "_worker_socket", return_value=(listener, None)), patch.object(
+            build_credentials.socket, "timeout", LegacySocketTimeout
+        ), self.assertRaisesRegex(TimeoutError, "Git credentials were not delivered"):
+            build_credentials.wait_for_credentials(17, [], timeout=0.02)
 
     def test_managed_worker_refuses_a_missing_descriptor(self):
         with ExitStack() as mocks:

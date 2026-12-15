@@ -16,7 +16,16 @@ from agent.inplace_receipt import ReceiptRefused, ReceiptStore
 from agent.job import JobModel, StepModel
 
 
-class LegacyCommitBaselineTests(unittest.TestCase):
+class GuardedRuntimeTestCase(unittest.TestCase):
+    def setUp(self):
+        # These tests supply their own bench executor. The pre-lock mount
+        # audit has a separate suite with no audit bypass.
+        audit = patch("agent.inplace_receipt.audit_receipt_mounts")
+        audit.start()
+        self.addCleanup(audit.stop)
+
+
+class LegacyCommitBaselineTests(GuardedRuntimeTestCase):
     container = "9d92d39c85181e19eb3287c2bbb3c3d7f5108a6d73bae9e89157075fb608c603"
     reference_container = "a" * 64
     startup = "sha256:c2c39fb20925d8dce79c0130cd9c9897756158972f41d0cebbae1ddff89e05b6"
@@ -27,6 +36,7 @@ class LegacyCommitBaselineTests(unittest.TestCase):
     sites = tuple(f"site-{index}.example.invalid" for index in range(6))
 
     def setUp(self):
+        super().setUp()
         database = SqliteDatabase(":memory:")
         binding = database.bind_ctx([JobModel, StepModel])
         binding.__enter__()
@@ -127,7 +137,8 @@ class LegacyCommitBaselineTests(unittest.TestCase):
         elif docker == ("image", "inspect"):
             result = self.inspect_image(args[-1])
         elif args[1] == "create":
-            self.assertIn(args[-1], (self.startup, self.committed))
+            self.assertIn(args[-2], (self.startup, self.committed))
+            self.assertIn("--read-only", args)
             return Mock(stdout=self.reference_container + "\n")
         elif args[1] == "cp":
             container, path = args[2].split(":", 1)
@@ -148,7 +159,11 @@ class LegacyCommitBaselineTests(unittest.TestCase):
                 symlink.linkname = self.app_symlink
                 archive.addfile(symlink)
             return Mock()
-        elif args[1] in ("exec", "rm"):
+        elif args[1] == "exec" and args[2] == "--user":
+            container = args[args.index("/usr/bin/find") - 1]
+            content = self.live_content if container == self.container else self.committed_content
+            return Mock(stdout=f"revision.py\0{0}.0000000000\0{len(content)}\0".encode())
+        elif args[1] in ("exec", "start", "rm"):
             return Mock()
         else:
             self.fail(f"Unexpected Docker command: {args}")
@@ -219,7 +234,7 @@ class LegacyCommitBaselineTests(unittest.TestCase):
                 (created,) = [
                     call.args[0] for call in self.docker.call_args_list if call.args[0][1] == "create"
                 ]
-                self.assertEqual(self.docker.call_args.args[0], ["docker", "rm", "-v", created[3]])
+                self.assertEqual(self.docker.call_args.args[0], ["docker", "rm", "-f", "-v", created[3]])
 
     def test_selects_exact_record_regardless_of_insert_order(self):
         self.add_commit({**self.data, "directory": self.bench.directory + "-other"})
@@ -356,7 +371,7 @@ class LegacyCommitBaselineTests(unittest.TestCase):
         self.legacy.assert_not_called()
 
 
-class GuardedCheckoutTests(unittest.TestCase):
+class GuardedCheckoutTests(GuardedRuntimeTestCase):
     def test_checkout_preserves_local_changes(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
@@ -393,7 +408,40 @@ class GuardedCheckoutTests(unittest.TestCase):
             self.assertEqual("local untracked file", untracked.read_text())
 
 
-class GuardedStepTests(unittest.TestCase):
+class GuardedStepTests(GuardedRuntimeTestCase):
+    def test_preflight_records_live_checkpoints_and_final_duration(self):
+        database = SqliteDatabase(":memory:")
+        self.addCleanup(database.close)
+        with database.bind_ctx([JobModel, StepModel]):
+            database.create_tables([JobModel, StepModel])
+            job = JobModel.create(name="Update Bench In Place", status="Running")
+            bench = Bench.__new__(Bench)
+            bench.server = Mock(job_record=Mock(model=job), step_record=None)
+            runtime = {"container_id": "pinned"}
+
+            def inspect(request, *, cache_directory, progress):
+                progress("Checking live application files")
+                row = StepModel.get()
+                self.assertEqual(row.name, "Guarded Preflight")
+                self.assertEqual(row.status, "Running")
+                self.assertIn("Checking live application files", json.loads(row.data)["output"])
+                return runtime
+
+            with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                stack.enter_context(patch.object(bench, "_guarded_runtime", side_effect=inspect))
+                stack.enter_context(patch.object(bench, "_guarded_maintenance"))
+                stack.enter_context(patch.object(bench, "_guarded_backup_targets", return_value={}))
+                stack.enter_context(patch.object(Bench, "sites", new_callable=PropertyMock, return_value={}))
+                bench.sites_directory = directory
+                verified = {}
+                bench._guarded_preflight({"sites": []}, [], Path(directory), verified)
+
+            row = StepModel.get()
+            self.assertEqual(row.status, "Success")
+            self.assertIsNotNone(row.duration)
+            self.assertIn("Guarded preflight complete", json.loads(row.data)["output"])
+            self.assertEqual(verified, {**runtime, "changed_apps": []})
+
     def test_nested_step_restores_the_parent_record(self):
         from unittest.mock import patch
 
@@ -424,8 +472,9 @@ class GuardedStepTests(unittest.TestCase):
         self.assertIsNone(fixture.step_record)
 
 
-class GuardedReceiptLifecycleTests(unittest.TestCase):
+class GuardedReceiptLifecycleTests(GuardedRuntimeTestCase):
     def setUp(self):
+        super().setUp()
         import time
         import uuid
 
@@ -501,13 +550,14 @@ class GuardedReceiptLifecycleTests(unittest.TestCase):
     def test_worker_exit_keeps_started_record_reserved(self):
         with self.assertRaises(SystemExit), self.store.update(self.request, dict):
             raise SystemExit(1)
-        with self.assertRaisesRegex(ReceiptRefused, "reconciliation"):
+        refused = self.assertRaisesRegex(ReceiptRefused, "reconciliation")
+        with self.store.lock(), refused:
             self.store.ensure_unreserved()
         with self.assertRaisesRegex(ReceiptRefused, "no successful release"):
             self.store.finalize(self.request, Mock(), Mock())
 
 
-class GuardedWriteReservationTests(unittest.TestCase):
+class GuardedWriteReservationTests(GuardedRuntimeTestCase):
     def test_server_scope_and_direct_sql_wait_for_verified_release(self):
         from types import SimpleNamespace
 
@@ -549,7 +599,7 @@ class GuardedWriteReservationTests(unittest.TestCase):
             site._run_sql_query.assert_called_once_with("select 1", False, False)
 
 
-class GuardedStandardMountTests(unittest.TestCase):
+class GuardedStandardMountTests(GuardedRuntimeTestCase):
     def test_standard_sites_bind_must_match_host_state(self):
         from unittest.mock import patch
 
@@ -687,7 +737,7 @@ db = SimpleNamespace(sql=lambda query: [("fixture", "fixture-db", 3306, 1)])
                     )
 
 
-class GuardedConfigEndpointTests(unittest.TestCase):
+class GuardedConfigEndpointTests(GuardedRuntimeTestCase):
     def test_generic_config_endpoint_leaves_root_to_reserved_operation(self):
         from agent.web import application
 

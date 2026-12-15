@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import re
 import shlex
@@ -12,6 +13,7 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from subprocess import Popen
 from typing import TYPE_CHECKING, Dict, List, TypedDict
@@ -34,9 +36,6 @@ from agent.build_utils.validations import check_python_syntax, get_package_manag
 from agent.exceptions import AgentException, RegistryDownException
 from agent.job import Job, Step, job, step
 from agent.registry_credentials import (
-    credential_patterns,
-    redact_output,
-    redact_push_error,
     registry_reference,
     resolve_registry,
 )
@@ -70,8 +69,17 @@ class PatchBuildAppInfo(TypedDict):
     hash: str
 
 
-class RegistryPushFailure(RuntimeError):
-    """A push failed; its message contains only the redacted reason."""
+class PushStage(str, Enum):
+    CREDENTIAL = "credential"
+    ENGINE = "engine"
+    HEALTH_BEFORE = "registry_health_before"
+    PUSH = "push"
+    HEALTH_AFTER = "registry_health_after"
+
+
+class RegistryPushFailure(AgentException):
+    def __init__(self, diagnostic):
+        super().__init__({"push_failure": diagnostic})
 
 
 class CloneError(AgentException):
@@ -775,25 +783,28 @@ class ImageBuilder(Base, JobMixin):
 
         for attempt in range(max_retries):
             self.output["push"].append({"id": "Retry", "output": "", "status": f"Success {attempt}"})
+            stage = PushStage.HEALTH_BEFORE
             try:
                 if not is_registry_healthy(registry["url"], registry["username"], registry["password"]):
                     raise RegistryDownException("Registry is currently down")
 
+                stage = PushStage.PUSH
                 self._push_image(client, registry)
 
+                stage = PushStage.HEALTH_AFTER
                 if not is_registry_healthy(registry["url"], registry["username"], registry["password"]):
                     raise RegistryDownException("Registry became unhealthy after push")
 
                 return self.output["push"]
 
-            except RegistryDownException as exc:
+            except RegistryDownException:
                 if attempt == max_retries - 1:
-                    _fail_registry_push(self, str(exc), registry)
+                    _fail_registry_push(self, stage)
                 self._wait_for_registry_recovery()
             except RegistryPushFailure:
                 raise
             except Exception as exc:
-                _fail_registry_push(self, _push_exception_message(exc), registry)
+                _fail_registry_push(self, stage, exc=exc)
 
         return None
 
@@ -975,12 +986,15 @@ class PatchImageBuilder(Base, JobMixin):
             f"docker commit --change='CMD [\"supervisord\"]' {self.container_name} {self._get_image_name()}"
         )
 
+    def registry_auth(self):
+        return resolve_registry(self.registry, os.getcwd())
+
     @step("Push Docker Image")
     def _push_patch_image(self):
-        environment = os.environ.copy()
-        client = docker.from_env(environment=environment, timeout=5 * 60)
-        _push_registry_image(self, client, resolve_registry(self.registry, os.getcwd()))
-        self._publish_throttled_output(True)
+        registry, client = _registry_push_client(self)
+        _push_registry_image(self, client, registry)
+        with contextlib.suppress(Exception):
+            self._publish_throttled_output(True)
         return self.output["push"]
 
     def _cleanup_container(self):
@@ -991,46 +1005,82 @@ class PatchImageBuilder(Base, JobMixin):
 def _registry_push_client(builder):
     try:
         registry = builder.registry_auth()
-    except ValueError:
-        _fail_registry_push(builder, "registry credential reference could not be resolved", {})
+    except Exception:
+        _fail_registry_push(builder, PushStage.CREDENTIAL)
     try:
         return registry, docker.from_env(environment=os.environ.copy(), timeout=5 * 60)
     except Exception as exc:
-        _fail_registry_push(builder, _push_exception_message(exc), registry)
+        _fail_registry_push(builder, PushStage.ENGINE, exc=exc)
 
 
-def _push_exception_message(exc):
-    if isinstance(exc, docker.errors.APIError):
-        detail = exc.explanation
-        message = detail.get("message") if isinstance(detail, dict) else detail
-        status = exc.status_code
-        prefix = (
-            f"Docker API HTTP {status}"
-            if type(status) is int and 100 <= status <= 599
-            else "Docker API error"
-        )
-        return f"{prefix}: {message}" if isinstance(message, str) and message else prefix
-    if isinstance(exc, (docker.errors.DockerException, requests.exceptions.RequestException)):
-        return f"{type(exc).__name__}: {exc}"
-    if isinstance(exc, OSError):
-        return exc.strerror or "Docker Engine I/O error"
-    return "unexpected Docker push failure"
+def _push_classification(http_status, message):
+    if http_status is not None:
+        return "http_4xx" if http_status < 500 else "http_5xx"
+    if re.search(r"\b(?:timeout|timed out|deadline exceeded)\b", message, re.I):
+        return "timeout"
+    if re.search(r"\b(?:connection reset|broken pipe)\b", message, re.I):
+        return "connection_reset"
+    if re.search(r"\bunexpected EOF\b", message, re.I):
+        return "unexpected_eof"
+    return "unknown"
 
 
-def _fail_registry_push(builder, reason, registry):
-    safe = redact_push_error(reason, registry) or "no error detail returned"
-    builder.output["push"].append({"status": "Docker image push failed", "error": safe})
-    # Preserve the terminal reason even if Redis progress publication fails.
+def _push_http_status(exc, fields, message):
+    response = getattr(exc, "response", None)
+    values = (getattr(response, "status_code", None), fields.get("code"), fields.get("statusCode"))
+    http_status = next((n for n in values if type(n) is int and 400 <= n <= 599), None)
+    if http_status is not None:
+        return http_status
+    match = re.search(r"\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?: code)?:?)\s+([45]\d{2})\b", message, re.I)
+    return int(match[1]) if match else None
+
+
+def _push_diagnostic(stage, exc, event):
+    detail = event.get("errorDetail") if event else getattr(exc, "explanation", None)
+    fields = detail if isinstance(detail, dict) else {}
+    message = fields.get("message") or detail
+    if event:
+        message = " ".join(text[:32768] for text in (message, event.get("error")) if isinstance(text, str))
+    if not isinstance(message, str):
+        message = str(exc) if exc is not None else ""
+    message = message[:65536]
+    http_status = _push_http_status(exc, fields, message)
+    classification = _push_classification(http_status, message)
+    if classification == "unknown":
+        if isinstance(exc, (TimeoutError, requests.exceptions.Timeout)):
+            classification = "timeout"
+        elif isinstance(exc, ConnectionResetError) or getattr(exc, "errno", None) == errno.ECONNRESET:
+            classification = "connection_reset"
+        elif isinstance(exc, EOFError):
+            classification = "unexpected_eof"
+    return {"stage": stage.value, "http_status": http_status, "classification": classification}
+
+
+def _fail_registry_push(builder, stage, *, exc=None, event=None):
+    diagnostic = _push_diagnostic(stage, exc, event)
+    builder.output["push"].append({"error": "Docker image push failed", "push_failure": diagnostic})
+    # A failed progress update cannot replace the classified Docker failure.
     with contextlib.suppress(Exception):
         builder._publish_throttled_output(True)
-    raise RegistryPushFailure(f"Docker image push failed: {safe}") from None
+    raise RegistryPushFailure(diagnostic) from None
+
+
+PUSH_LAYER_STATES = {"Preparing", "Waiting", "Pushing", "Pushed", "Layer already exists", "Mounted"}
+
+
+def _push_progress(line):
+    layer, status = line.get("id"), line.get("status")
+    if not isinstance(layer, str) or not re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{64})", layer):
+        return None
+    if not isinstance(status, str) or status not in PUSH_LAYER_STATES:
+        return None
+    return {"id": layer, "status": status}
 
 
 def _push_registry_image(builder, client, registry):
     destination, slash, _ = builder.image_repository.partition("/")
     if not slash or destination != registry["url"].split("://")[-1].rstrip("/"):
-        _fail_registry_push(builder, "destination does not match the configured registry", registry)
-    patterns = credential_patterns(registry)
+        _fail_registry_push(builder, PushStage.PUSH)
     auth = {
         "username": registry["username"],
         "password": registry["password"],
@@ -1041,19 +1091,17 @@ def _push_registry_image(builder, client, registry):
             builder.image_repository, builder.image_tag, stream=True, decode=True, auth_config=auth
         ):
             if not isinstance(line, dict):
-                _fail_registry_push(builder, "invalid Docker push stream record", registry)
+                _fail_registry_push(builder, PushStage.PUSH)
             if line.get("error") or line.get("errorDetail"):
-                detail = line.get("errorDetail")
-                message = detail.get("message") if isinstance(detail, dict) else None
-                if not isinstance(message, str) or not message.strip():
-                    message = line.get("error")
-                _fail_registry_push(builder, message, registry)
-            builder.output["push"].append(redact_output(line, patterns))
-            builder._publish_throttled_output(False)
+                _fail_registry_push(builder, PushStage.PUSH, event=line)
+            if progress := _push_progress(line):
+                builder.output["push"].append(progress)
+                with contextlib.suppress(Exception):
+                    builder._publish_throttled_output(False)
     except RegistryPushFailure:
         raise
     except Exception as exc:
-        _fail_registry_push(builder, _push_exception_message(exc), registry)
+        _fail_registry_push(builder, PushStage.PUSH, exc=exc)
 
 
 def get_clone_directory():

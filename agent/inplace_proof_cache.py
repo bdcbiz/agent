@@ -9,6 +9,8 @@ import uuid
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
+from agent.inplace_receipt import ReceiptRefused
+
 
 def _file_identity(path):
     info = path.stat()
@@ -69,11 +71,27 @@ def _writable_sources(container_id):
                 yield source
 
 
-def _exposes(source, directory, identities, socket):
-    if _file_identity(source) in identities or source in socket.parents:
+def _exposes(source, directory, identities):
+    if _file_identity(source) in identities:
         return True
     directory_identity = _file_identity(directory)
     return any(_file_identity(parent) == directory_identity for parent in source.parents)
+
+
+def _check_mount(mount, directory, identities, socket, socket_identity, host_mounts):
+    source = mount.resolve(strict=True)
+    nested = [child for child in host_mounts if source in child.parents]
+    safe = True
+    for path in [source, *nested]:
+        try:
+            reachable = path.resolve(strict=True)
+            if _exposes(reachable, directory, identities):
+                raise ReceiptRefused("A container mount exposes the guarded receipt directory")
+            if reachable in socket.parents or _file_identity(reachable) == socket_identity:
+                safe = False
+        except OSError:
+            safe = False
+    return safe
 
 
 def cache_isolated(directory, container_id):
@@ -83,20 +101,21 @@ def cache_isolated(directory, container_id):
             return False
         socket = _local_docker_socket()
         host_mounts = tuple(_host_mount_points())
-        identities = {_file_identity(path) for path in (*directory.parents, directory, socket)}
+        identities = {_file_identity(path) for path in (*directory.parents, directory)}
+        socket_identity = _file_identity(socket)
         cache = directory / "app-image-proof"
         if cache.exists():
             identities.add(_file_identity(cache))
+        isolated = True
         for mount in _writable_sources(container_id):
-            source = mount.resolve(strict=True)
-            if _exposes(source, directory, identities, socket):
-                return False
-            nested = (child for child in host_mounts if source in child.parents)
-            if any(_exposes(child.resolve(strict=True), directory, identities, socket) for child in nested):
-                return False
+            try:
+                if not _check_mount(mount, directory, identities, socket, socket_identity, host_mounts):
+                    isolated = False
+            except OSError:
+                isolated = False
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError):
         return False
-    return True
+    return isolated
 
 
 @contextmanager

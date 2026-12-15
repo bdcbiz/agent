@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from agent.inplace_proof_cache import cache_isolated, read_image_proof, save_image_proof
+from agent.inplace_receipt import ReceiptRefused
 
 CONTAINER = "a" * 64
 KEY = ["sha256:" + "a" * 64, 2, "/bench/apps"]
@@ -77,10 +78,11 @@ class ImageCacheTests(unittest.TestCase):
             with patch("agent.inplace_proof_cache.subprocess.check_output", side_effect=[CONTAINER, rows]):
                 return cache_isolated(self.cache, CONTAINER)
 
-        self.assertFalse(exposed(alias, True))
-        self.assertFalse(exposed(self.root, True))
+        for source, write in ((alias, True), (self.root, True), (self.root, False)):
+            refused = self.assertRaisesRegex(ReceiptRefused, "exposes the guarded receipt directory")
+            with self.subTest(source=source, write=write), refused:
+                exposed(source, write)
         self.assertTrue(exposed(sibling, True))
-        self.assertFalse(exposed(self.root, False))
 
     def test_nested_host_bind_alias_blocks_cache(self):
         exported = self.root / "exported"
@@ -89,8 +91,16 @@ class ImageCacheTests(unittest.TestCase):
         alias.symlink_to(self.cache.parent, target_is_directory=True)
         with patch("agent.inplace_proof_cache._host_mount_points", return_value=[alias]), patch(
             "agent.inplace_proof_cache._writable_sources", return_value=[exported]
-        ):
-            self.assertFalse(cache_isolated(self.cache, CONTAINER))
+        ), self.assertRaisesRegex(ReceiptRefused, "exposes the guarded receipt directory"):
+            cache_isolated(self.cache, CONTAINER)
+
+    def test_missing_nested_host_mount_does_not_mask_a_known_parent_exposure(self):
+        with patch(
+            "agent.inplace_proof_cache._host_mount_points", return_value=[self.root / "missing"]
+        ), patch(
+            "agent.inplace_proof_cache._writable_sources", return_value=[self.root]
+        ), self.assertRaisesRegex(ReceiptRefused, "exposes the guarded receipt directory"):
+            cache_isolated(self.cache, CONTAINER)
 
     def test_unavailable_or_incomplete_mount_inventory_disables_cache(self):
         with patch("agent.inplace_proof_cache.subprocess.check_output", return_value=""):

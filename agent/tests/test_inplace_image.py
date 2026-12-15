@@ -394,7 +394,7 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
             with self.assertRaisesRegex(ReceiptRefused, "does not use the receipt image"):
                 self.verify(source, source, container_id=RESTORED_CONTAINER, verify_restored=wrong_image)
 
-    def test_writable_bind_disables_warm_proof(self):
+    def test_writable_bind_refuses_guarded_preflight(self):
         source = {SOURCE_PATH: self.source}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -402,15 +402,16 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
             cache.mkdir(parents=True, mode=0o700)
             self.verify(source, source, cache_directory=cache)
             for exposed in (root, cache.parent, cache, cache / "app-image-proof"):
-                with self.subTest(source=exposed):
-                    copied = []
+                copied = []
+                refused = self.assertRaisesRegex(ReceiptRefused, "exposes the guarded receipt directory")
+                with self.subTest(source=exposed), refused:
                     self.verify(
                         source, source, cache_directory=cache, writable_sources=[exposed], copied=copied
                     )
-                    self.assertEqual(copied, [IMAGE_CONTAINER, LIVE_CONTAINER])
+                self.assertEqual(copied, [])
             changed = {SOURCE_PATH: self.stale_source}
             self.verify(changed, changed, cache_directory=cache)
-            with self.assertRaisesRegex(ReceiptRefused, "Running app files differ"):
+            with self.assertRaisesRegex(ReceiptRefused, "exposes the guarded receipt directory"):
                 self.verify(source, changed, cache_directory=cache, writable_sources=[cache.parent])
 
     def test_cached_digest_preserves_the_bytecode_comparison(self):

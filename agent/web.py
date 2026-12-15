@@ -981,18 +981,107 @@ def deactivate_site(bench, site):
 )
 @validate_bench_and_site
 def update_site_migrate(bench, site):
+    from agent import hub_window as runtime
+    from agent import hub_window_evidence as evidence
+
     data = request.json
-    job = Server().update_site_migrate_job(
-        site,
-        bench,
-        data["target"],
-        data.get("activate", True),
-        data.get("skip_failing_patches", False),
-        data.get("skip_backups", False),
-        data.get("before_migrate_scripts", {}),
-        data.get("skip_search_index", True),
-    )
-    return {"job": job}
+    contract = data.get("hub_window")
+    if contract is None and data.get("target") != evidence.FORWARD:
+        return _enqueue_site_migrate(bench, site, data)
+    try:
+        runtime.validate_migration(
+            site,
+            bench,
+            data.get("target"),
+            data.get("activate"),
+            data.get("skip_failing_patches"),
+            data.get("skip_backups"),
+            data.get("before_migrate_scripts"),
+            contract,
+        )
+        job_id = request.headers.get("X-Agent-Job-Id", "")
+        if not evidence.JOB.fullmatch(job_id):
+            raise ValueError("Missing correlated Hub Agent Job")
+        from filelock import FileLock
+
+        directory = runtime.state_directory(Server())
+        with FileLock(directory / "migration.lock", timeout=5):
+            ids = _hub_window_job_ids(job_id)
+            if len(ids) == 1:
+                return {"job": ids[0]}
+            # Any crash after this durable reservation requires inspection. No duplicate enqueue.
+            runtime.reserve_once(directory, "migration", job_id)
+            return _enqueue_site_migrate(bench, site, data)
+    except Exception:
+        return {"error": "Hub migration refused or unverified"}, 409
+
+
+def _enqueue_site_migrate(bench, site, data):
+    return {
+        "job": Server().update_site_migrate_job(
+            site,
+            bench,
+            data["target"],
+            data["activate"],
+            data["skip_failing_patches"],
+            data.get("skip_backups", False),
+            data.get("before_migrate_scripts", {}),
+            data.get("skip_search_index", True),
+            hub_window=data.get("hub_window"),
+        )
+    }
+
+
+@application.route("/hub-window/proof/<kind>/<approval>/<record>")
+def hub_window_proof(kind, approval, record):
+    from agent import hub_window as runtime
+    from agent import hub_window_restore as restore
+
+    verifiers = {
+        "cutover": runtime.verify_cutover,
+        "opening": runtime.verify_opening,
+        "rollback": runtime.verify_rollback_runtime,
+        "restored": restore.verify_restored,
+    }
+    if kind not in verifiers:
+        return {"error": "Unknown Hub proof"}, 404
+    try:
+        return verifiers[kind](record, approval)
+    except Exception:
+        return {"error": "Hub window proof refused or unverified"}, 409
+
+
+@application.route("/hub-window/open", methods=["POST"])
+def open_hub_window():
+    from agent import hub_window as runtime
+
+    data = request.get_json()
+    if not isinstance(data, dict) or set(data) != {"approval", "opening"}:
+        return {"error": "Invalid Hub opening request"}, 409
+    try:
+        server = Server()
+        with hold_server_writes(server):
+            return runtime.open_site(server, data["approval"], data["opening"])
+    except Exception:
+        return {"error": "Hub opening refused or unverified"}, 409
+
+
+def _hub_window_job_ids(job_id):
+    return [
+        row.id
+        for row in JobModel.select(JobModel.id)
+        .where((JobModel.agent_job_id == job_id) & (JobModel.name == "Update Site Migrate"))
+        .limit(2)
+    ]
+
+
+@application.route("/hub-window/job/<job_id>")
+def hub_window_job(job_id):
+    from agent import hub_window_evidence as evidence
+
+    if not evidence.JOB.fullmatch(job_id):
+        return {"error": "Unknown Hub Agent Job"}, 404
+    return {"ids": _hub_window_job_ids(job_id)}
 
 
 @application.route("/benches/<string:bench>/sites/<string:site>/update/pull", methods=["POST"])
@@ -2037,3 +2126,21 @@ def backup_db():
     offsite = data.get("offsite")
     job = SnapshotRecovery().backup_db(site, database_ip, database_name, mariadb_root_password, offsite)
     return {"job": job}
+
+
+@application.before_request
+def keep_hub_window_held():
+    from agent import hub_window_evidence as evidence
+
+    args = request.view_args or {}
+    if (
+        request.method not in {"GET", "HEAD", "OPTIONS"}
+        and request.endpoint != "update_site_migrate"
+        and (
+            args.get("site") == evidence.SITE
+            or args.get("bench") in {evidence.SOURCE, evidence.FORWARD, evidence.ROLLBACK}
+        )
+        and (evidence.ROOT / "active").exists()
+    ):
+        return {"error": "The Hub window holds this route"}, 409
+    return None

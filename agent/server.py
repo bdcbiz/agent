@@ -597,26 +597,48 @@ class Server(Base):
         skip_backups,
         before_migrate_scripts: dict[str, str] | None = None,
         skip_search_index: bool = True,
+        hub_window=None,
     ):
+        from agent import hub_window as runtime
+        from agent import hub_window_evidence as evidence
+
+        admitted = target == evidence.FORWARD or hub_window is not None
+        if admitted:
+            runtime.validate_migration(
+                name,
+                source,
+                target,
+                activate,
+                skip_failing_patches,
+                skip_backups,
+                before_migrate_scripts,
+                hub_window,
+            )
+
         if before_migrate_scripts is None:
             before_migrate_scripts = {}
 
         source = Bench(source, self)
         site = Site(name, source)
 
-        site.enable_maintenance_mode()
-        site.wait_till_ready()
+        if not admitted:
+            site.enable_maintenance_mode()
+            site.wait_till_ready()
 
         if not skip_backups:
             site.clear_backup_directory()
             site.tablewise_backup()
 
         target = Bench(target, self)
+        runtime.check_before_move(hub_window, target, name)
         self.move_site(site, target)
 
-        source.setup_nginx(ignore_missing_site_configs=True)
-        target.setup_nginx_target()
-        self.reload_nginx()
+        if admitted:
+            runtime.verify_cutover(hub_window["freeze"], hub_window["approval"], prospective=False)
+        else:
+            source.setup_nginx(ignore_missing_site_configs=True)
+            target.setup_nginx_target()
+            self.reload_nginx()
 
         site = Site(name, target)
 
@@ -638,8 +660,7 @@ class Server(Base):
                 "execute frappe.website.doctype.website_theme.website_theme.generate_theme_files_if_not_exist"
             )
 
-        if activate:
-            site.disable_maintenance_mode()
+        runtime.finish_migration(site, hub_window, activate)
 
         with suppress(Exception):
             # Don't fail job on failure

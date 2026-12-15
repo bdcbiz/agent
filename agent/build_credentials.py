@@ -17,6 +17,8 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 LIMIT = 65536
+MANAGED_SOCKET_ROOT = Path("/run/almadrasa-agent-credentials")
+MANAGED_SOCKET_FD = "ALMADRASA_CREDENTIAL_SOCKET_FD"
 BUILD_PREFIX = "credential-free-v1-app-"
 GITHUB_URL = re.compile(r"https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+[.]git\Z")
 TOKEN = re.compile(r"ghs_[A-Za-z0-9_.-]{15,2048}\Z")
@@ -55,9 +57,25 @@ def validate_clone_urls(instructions):
             raise ValueError("Build clone URL must be credential-free")
 
 
-def _address(job_id):
+def _job_id(job_id):
     if not re.fullmatch(r"[1-9][0-9]{0,17}", str(job_id)):
         raise ValueError("invalid builder job ID")
+    return str(job_id)
+
+
+def _managed_address(job_id):
+    directory = MANAGED_SOCKET_ROOT / _job_id(job_id)
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o750:
+        raise ValueError("unsafe managed credential socket directory")
+    return directory / "listener"
+
+
+def _address(job_id):
+    _job_id(job_id)
     namespace = hashlib.sha256(os.fsencode(os.getcwd())).hexdigest()[:16]
     directory = Path(tempfile.gettempdir()) / f"ag-git-{os.getuid()}-{namespace}"
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -84,9 +102,10 @@ def _transfer(connection, value=None):
 def contact_worker(job_id, envelope=None):
     """Call only behind the existing authenticated Agent HTTPS route."""
     message = {"operation": "offer"} if envelope is None else {"operation": "deliver", "envelope": envelope}
+    path = _managed_address(job_id) or _address(job_id)
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(5)
-        client.connect(str(_address(job_id)))
+        client.connect(str(path))
         _transfer(client, message)
         return _transfer(client)
 
@@ -106,10 +125,18 @@ def wait_for_credentials(job_id, instructions, *, timeout=240):
         ).decode(),
         "sources": requested,
     }
-    path = _address(job_id)
+    managed_path = _managed_address(job_id)
+    inherited = os.environ.pop(MANAGED_SOCKET_FD, None)
+    if (managed_path is None) != (inherited is None):
+        raise ValueError("managed credential socket is unavailable")
+    path = managed_path or _address(job_id)
     deadline = time.monotonic() + timeout
-    with socket.socket(socket.AF_UNIX) as server:
-        server.bind(str(path))
+    server = socket.socket(fileno=int(inherited)) if inherited is not None else socket.socket(socket.AF_UNIX)
+    with server:
+        if managed_path is None:
+            server.bind(str(path))
+        elif server.family != socket.AF_UNIX or server.getsockname() != str(managed_path):
+            raise ValueError("unexpected managed credential socket")
         try:
             server.listen(4)
             while (remaining := deadline - time.monotonic()) > 0:
@@ -132,7 +159,8 @@ def wait_for_credentials(job_id, instructions, *, timeout=240):
                     except (ValueError, KeyError, TypeError, OSError):
                         continue
         finally:
-            path.unlink(missing_ok=True)
+            if managed_path is None:
+                path.unlink(missing_ok=True)
     raise TimeoutError("Git credentials were not delivered to this build")
 
 

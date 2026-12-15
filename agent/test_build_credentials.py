@@ -1,9 +1,13 @@
 """Runtime Git credential boundary tests with synthetic values."""
 
 import os
+from pathlib import Path
+import socket
+import tempfile
 import unittest
 from unittest.mock import patch
 
+from agent import build_credentials
 from agent.build_credentials import BUILD_PREFIX, git_fetch_environment, validate_clone_urls
 
 
@@ -34,3 +38,39 @@ class TestRuntimeGitCredentials(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 validate_clone_urls([altered])
+
+
+    def test_managed_worker_keeps_socket_for_controller_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
+            path = Path(tmp) / "listener"
+            listener.bind(str(path))
+            descriptor = os.dup(listener.fileno())
+            with (
+                patch.object(build_credentials, "_managed_address", return_value=path),
+                patch.object(build_credentials, "_address", side_effect=AssertionError("legacy socket used")),
+                patch.dict(os.environ, {build_credentials.MANAGED_SOCKET_FD: str(descriptor)}),
+                self.assertRaises(TimeoutError),
+            ):
+                build_credentials.wait_for_credentials(17, [], timeout=0.02)
+            self.assertTrue(path.is_socket())
+            with self.assertRaises(OSError):
+                os.fstat(descriptor)
+
+    def test_managed_worker_refuses_a_missing_descriptor(self):
+        with (
+            patch.object(build_credentials, "_managed_address", return_value=Path("/unused")),
+            patch.object(build_credentials, "_address", side_effect=AssertionError("legacy socket used")),
+            patch.dict(os.environ, {}, clear=True),
+            self.assertRaisesRegex(ValueError, "unavailable"),
+        ):
+            build_credentials.wait_for_credentials(17, [])
+
+    def test_web_prefers_managed_socket_for_job(self):
+        with (
+            patch.object(build_credentials, "_managed_address", return_value=Path("/managed/17/listener")),
+            patch.object(build_credentials, "_address", side_effect=AssertionError("legacy socket used")),
+            patch.object(build_credentials.socket, "socket") as factory,
+            patch.object(build_credentials, "_transfer"),
+        ):
+            build_credentials.contact_worker(17)
+        factory.return_value.__enter__.return_value.connect.assert_called_once_with("/managed/17/listener")

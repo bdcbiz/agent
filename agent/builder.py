@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Dict, List, TypedDict
 
 import docker
 import jinja2
+import requests
 import semantic_version as sv
 
 from agent.base import Base
@@ -35,6 +36,7 @@ from agent.job import Job, Step, job, step
 from agent.registry_credentials import (
     credential_patterns,
     redact_output,
+    redact_push_error,
     registry_reference,
     resolve_registry,
 )
@@ -66,6 +68,10 @@ class PatchBuildAppInfo(TypedDict):
     app: str
     url: str
     hash: str
+
+
+class RegistryPushFailure(RuntimeError):
+    """A push failed; its message contains only the redacted reason."""
 
 
 class CloneError(AgentException):
@@ -765,9 +771,7 @@ class ImageBuilder(Base, JobMixin):
     @step("Push Docker Image")
     def _push_docker_image(self):
         max_retries = 3
-        registry = self.registry_auth()
-        environment = os.environ.copy()
-        client = docker.from_env(environment=environment, timeout=5 * 60)
+        registry, client = _registry_push_client(self)
 
         for attempt in range(max_retries):
             self.output["push"].append({"id": "Retry", "output": "", "status": f"Success {attempt}"})
@@ -782,16 +786,14 @@ class ImageBuilder(Base, JobMixin):
 
                 return self.output["push"]
 
-            except RegistryDownException as e:
+            except RegistryDownException as exc:
                 if attempt == max_retries - 1:
-                    self._publish_throttled_output(True)
-                    raise Exception("Failed to push image after multiple attempts") from e
-
+                    _fail_registry_push(self, str(exc), registry)
                 self._wait_for_registry_recovery()
-
-            except Exception:
-                self._publish_throttled_output(True)
-                raise RuntimeError("Docker image push failed") from None
+            except RegistryPushFailure:
+                raise
+            except Exception as exc:
+                _fail_registry_push(self, _push_exception_message(exc), registry)
 
         return None
 
@@ -986,10 +988,48 @@ class PatchImageBuilder(Base, JobMixin):
             self.execute(f"docker rm -f {self.container_name}")
 
 
+def _registry_push_client(builder):
+    try:
+        registry = builder.registry_auth()
+    except ValueError:
+        _fail_registry_push(builder, "registry credential reference could not be resolved", {})
+    try:
+        return registry, docker.from_env(environment=os.environ.copy(), timeout=5 * 60)
+    except Exception as exc:
+        _fail_registry_push(builder, _push_exception_message(exc), registry)
+
+
+def _push_exception_message(exc):
+    if isinstance(exc, docker.errors.APIError):
+        detail = exc.explanation
+        message = detail.get("message") if isinstance(detail, dict) else detail
+        status = exc.status_code
+        prefix = (
+            f"Docker API HTTP {status}"
+            if type(status) is int and 100 <= status <= 599
+            else "Docker API error"
+        )
+        return f"{prefix}: {message}" if isinstance(message, str) and message else prefix
+    if isinstance(exc, (docker.errors.DockerException, requests.exceptions.RequestException)):
+        return f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, OSError):
+        return exc.strerror or "Docker Engine I/O error"
+    return "unexpected Docker push failure"
+
+
+def _fail_registry_push(builder, reason, registry):
+    safe = redact_push_error(reason, registry) or "no error detail returned"
+    builder.output["push"].append({"status": "Docker image push failed", "error": safe})
+    # Preserve the terminal reason even if Redis progress publication fails.
+    with contextlib.suppress(Exception):
+        builder._publish_throttled_output(True)
+    raise RegistryPushFailure(f"Docker image push failed: {safe}") from None
+
+
 def _push_registry_image(builder, client, registry):
     destination, slash, _ = builder.image_repository.partition("/")
     if not slash or destination != registry["url"].split("://")[-1].rstrip("/"):
-        raise RuntimeError("Docker push destination does not match the configured registry")
+        _fail_registry_push(builder, "destination does not match the configured registry", registry)
     patterns = credential_patterns(registry)
     auth = {
         "username": registry["username"],
@@ -1000,14 +1040,20 @@ def _push_registry_image(builder, client, registry):
         for line in client.images.push(
             builder.image_repository, builder.image_tag, stream=True, decode=True, auth_config=auth
         ):
-            if not isinstance(line, dict) or line.get("error") or line.get("errorDetail"):
-                raise RuntimeError
+            if not isinstance(line, dict):
+                _fail_registry_push(builder, "invalid Docker push stream record", registry)
+            if line.get("error") or line.get("errorDetail"):
+                detail = line.get("errorDetail")
+                message = detail.get("message") if isinstance(detail, dict) else None
+                if not isinstance(message, str) or not message.strip():
+                    message = line.get("error")
+                _fail_registry_push(builder, message, registry)
             builder.output["push"].append(redact_output(line, patterns))
             builder._publish_throttled_output(False)
-    except Exception:
-        builder.output["push"].append({"status": "Docker image push failed"})
-        builder._publish_throttled_output(True)
-        raise RuntimeError("Docker image push failed") from None
+    except RegistryPushFailure:
+        raise
+    except Exception as exc:
+        _fail_registry_push(builder, _push_exception_message(exc), registry)
 
 
 def get_clone_directory():

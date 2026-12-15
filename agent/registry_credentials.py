@@ -18,6 +18,40 @@ SHELL_WORD = r"""(?:'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|\\.|[^\s'"\\])+"""
 LOGIN_PASSWORD = re.compile(r"(\bdocker\s+login\b[^\r\n]*?\s(?:-p|--password)(?:=|\s+))(" + SHELL_WORD + ")")
 
 
+# Error messages may include returned auth headers or signed URLs as well as
+# the credential supplied to Docker. Drop the whole URL, including its query.
+ERROR_URL = re.compile(r"""https?://[^\s<>"'\\]+""", re.IGNORECASE)
+ERROR_QUERY = re.compile(r"""(?<=\S)\?[^\s<>"']+""")
+ERROR_HEADER = re.compile(r"(?i)\b(?:basic|bearer)\s+[A-Za-z0-9._~+/=-]{8,}")
+ERROR_SECRET = re.compile(
+    r"""(?i)(["']?(?:x-registry-auth|authorization|identitytoken|registrytoken|"""
+    r"""access[_-]?token|token|password|passwd|secret|signature)["']?\s*[:=]\s*)"""
+    r"""(?:\[[^\]\r\n]*\]|"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|"""
+    r"""(?:basic|bearer)\s+[^\s,;]+|[^\s,;}]+)"""
+)
+ERROR_TOKEN = re.compile(r"(?i)\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_.-]{15,}")
+MAX_PUSH_ERROR = 512
+MAX_PUSH_ERROR_INPUT = 65536
+
+
+def redact_push_error(message, registry):
+    if not isinstance(message, str):
+        return ""
+    if len(message) > MAX_PUSH_ERROR_INPUT:
+        return "oversized Docker error detail omitted"
+    message = redact_output(message, credential_patterns(registry))
+    username = registry.get("username")
+    if isinstance(username, str) and username:
+        message = re.sub(r"(?<![\w.-])" + re.escape(username) + r"(?![\w.-])", MASK, message)
+    message = ERROR_URL.sub("[redacted URL]", message.replace(r"\/", "/"))
+    message = ERROR_QUERY.sub("?[redacted]", message)
+    message = ERROR_SECRET.sub(lambda match: match[1] + MASK, message)
+    message = ERROR_HEADER.sub(MASK, message)
+    message = ERROR_TOKEN.sub(MASK, message)
+    message = "".join(ch if ch.isprintable() else " " for ch in message)
+    return " ".join(message.split())[:MAX_PUSH_ERROR]
+
+
 def registry_reference(value):
     if (
         not isinstance(value, dict)

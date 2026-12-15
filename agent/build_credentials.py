@@ -110,6 +110,23 @@ def contact_worker(job_id, envelope=None):
         return _transfer(client)
 
 
+def _worker_socket(job_id):
+    path = _managed_address(job_id)
+    descriptor = os.environ.pop(MANAGED_SOCKET_FD, None)
+    if (path is None) != (descriptor is None):
+        raise ValueError("managed credential socket is unavailable")
+    if descriptor is None:
+        return socket.socket(socket.AF_UNIX), _address(job_id)
+    listener = socket.socket(fileno=int(descriptor))
+    try:
+        if listener.family != socket.AF_UNIX or listener.getsockname() != str(path):
+            raise ValueError("unexpected managed credential socket")
+        return listener, None
+    except BaseException:
+        listener.close()
+        raise
+
+
 def wait_for_credentials(job_id, instructions, *, timeout=240):
     expected = {row["source"] for row in instructions}
     requested = [
@@ -125,18 +142,11 @@ def wait_for_credentials(job_id, instructions, *, timeout=240):
         ).decode(),
         "sources": requested,
     }
-    managed_path = _managed_address(job_id)
-    inherited = os.environ.pop(MANAGED_SOCKET_FD, None)
-    if (managed_path is None) != (inherited is None):
-        raise ValueError("managed credential socket is unavailable")
-    path = managed_path or _address(job_id)
+    server, legacy_path = _worker_socket(job_id)
     deadline = time.monotonic() + timeout
-    server = socket.socket(fileno=int(inherited)) if inherited is not None else socket.socket(socket.AF_UNIX)
     with server:
-        if managed_path is None:
-            server.bind(str(path))
-        elif server.family != socket.AF_UNIX or server.getsockname() != str(managed_path):
-            raise ValueError("unexpected managed credential socket")
+        if legacy_path is not None:
+            server.bind(str(legacy_path))
         try:
             server.listen(4)
             while (remaining := deadline - time.monotonic()) > 0:
@@ -159,8 +169,8 @@ def wait_for_credentials(job_id, instructions, *, timeout=240):
                     except (ValueError, KeyError, TypeError, OSError):
                         continue
         finally:
-            if managed_path is None:
-                path.unlink(missing_ok=True)
+            if legacy_path is not None:
+                legacy_path.unlink(missing_ok=True)
     raise TimeoutError("Git credentials were not delivered to this build")
 
 

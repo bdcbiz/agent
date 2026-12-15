@@ -1,10 +1,11 @@
 """Runtime Git credential boundary tests with synthetic values."""
 
 import os
-from pathlib import Path
 import socket
 import tempfile
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
 from agent import build_credentials
@@ -39,38 +40,48 @@ class TestRuntimeGitCredentials(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_clone_urls([altered])
 
-
     def test_managed_worker_keeps_socket_for_controller_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
             path = Path(tmp) / "listener"
             listener.bind(str(path))
             descriptor = os.dup(listener.fileno())
-            with (
-                patch.object(build_credentials, "_managed_address", return_value=path),
-                patch.object(build_credentials, "_address", side_effect=AssertionError("legacy socket used")),
-                patch.dict(os.environ, {build_credentials.MANAGED_SOCKET_FD: str(descriptor)}),
-                self.assertRaises(TimeoutError),
-            ):
-                build_credentials.wait_for_credentials(17, [], timeout=0.02)
+            with ExitStack() as mocks:
+                mocks.enter_context(patch.object(build_credentials, "_managed_address", return_value=path))
+                mocks.enter_context(
+                    patch.object(
+                        build_credentials, "_address", side_effect=AssertionError("legacy socket used")
+                    )
+                )
+                mocks.enter_context(
+                    patch.dict(os.environ, {build_credentials.MANAGED_SOCKET_FD: str(descriptor)})
+                )
+                with self.assertRaises(TimeoutError):
+                    build_credentials.wait_for_credentials(17, [], timeout=0.02)
             self.assertTrue(path.is_socket())
             with self.assertRaises(OSError):
                 os.fstat(descriptor)
 
     def test_managed_worker_refuses_a_missing_descriptor(self):
-        with (
-            patch.object(build_credentials, "_managed_address", return_value=Path("/unused")),
-            patch.object(build_credentials, "_address", side_effect=AssertionError("legacy socket used")),
-            patch.dict(os.environ, {}, clear=True),
-            self.assertRaisesRegex(ValueError, "unavailable"),
-        ):
-            build_credentials.wait_for_credentials(17, [])
+        with ExitStack() as mocks:
+            mocks.enter_context(
+                patch.object(build_credentials, "_managed_address", return_value=Path("/unused"))
+            )
+            mocks.enter_context(
+                patch.object(build_credentials, "_address", side_effect=AssertionError("legacy socket used"))
+            )
+            mocks.enter_context(patch.dict(os.environ, {}, clear=True))
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                build_credentials.wait_for_credentials(17, [])
 
     def test_web_prefers_managed_socket_for_job(self):
-        with (
-            patch.object(build_credentials, "_managed_address", return_value=Path("/managed/17/listener")),
-            patch.object(build_credentials, "_address", side_effect=AssertionError("legacy socket used")),
-            patch.object(build_credentials.socket, "socket") as factory,
-            patch.object(build_credentials, "_transfer"),
-        ):
+        with ExitStack() as mocks:
+            mocks.enter_context(
+                patch.object(build_credentials, "_managed_address", return_value=Path("/managed/17/listener"))
+            )
+            mocks.enter_context(
+                patch.object(build_credentials, "_address", side_effect=AssertionError("legacy socket used"))
+            )
+            factory = mocks.enter_context(patch.object(build_credentials.socket, "socket"))
+            mocks.enter_context(patch.object(build_credentials, "_transfer"))
             build_credentials.contact_worker(17)
         factory.return_value.__enter__.return_value.connect.assert_called_once_with("/managed/17/listener")

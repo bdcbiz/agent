@@ -85,12 +85,6 @@ class Server(Base):
     def backup_workers(self) -> int:
         return self.config.get("backup_workers", 1)
 
-    def docker_login(self, registry):
-        url = shlex.quote(registry["url"])
-        username = shlex.quote(registry["username"])
-        password = shlex.quote(registry["password"])
-        return self.execute(f"docker login -u {username} -p {password} {url}")
-
     def docker_inspect_manifest(self, image_tag: str):
         try:
             return self.execute(f"docker manifest inspect {shlex.quote(image_tag)}")

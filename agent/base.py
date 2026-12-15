@@ -89,6 +89,34 @@ class Base:
             self.log()
         return self.data
 
+    def docker_login(self, registry: dict[str, str]) -> None:
+        """Authenticate without placing registry credentials in command or job output."""
+        try:
+            subprocess.run(
+                [
+                    "docker",
+                    "login",
+                    "--username",
+                    registry["username"],
+                    "--password-stdin",
+                    "--",
+                    registry["url"],
+                ],
+                input=(registry["password"] + "\n").encode(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=self.directory,
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            raise AgentException(
+                {
+                    "command": "docker login --password-stdin",
+                    "status": "Failure",
+                    "output": "Docker registry login failed",
+                }
+            ) from None
+
     def run_subprocess(self, command, directory, input, executable, non_zero_throw=True):
         # Start a child process and start reading output immediately
         if isinstance(command, str):

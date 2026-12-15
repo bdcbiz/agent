@@ -97,6 +97,8 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
                 archive.addfile(member)
 
     def create_verifier(self, command, state):
+        self.assertIn("--no-healthcheck", command)
+        self.assertEqual(command[command.index("--log-driver") + 1], "none")
         if "--mount" not in command:
             return Mock(stdout=IMAGE_CONTAINER + "\n")
         self.assertEqual(command[command.index("--network") + 1], "none")

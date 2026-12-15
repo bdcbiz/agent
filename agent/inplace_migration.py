@@ -58,11 +58,24 @@ def _sync_changes(frappe, sync, diff, apps_root, modern):
         modules = {frappe.scrub(name) for name in frappe.get_module_list(app)}
         for file in files:
             path = PurePosixPath(file)
-            if package in path.parents and is_sync_path(
-                path.relative_to(package), modules, importable, app_rooted, modern
+            if package not in path.parents:
+                continue
+            relative = path.relative_to(package)
+            if is_sync_path(relative, modules, importable, app_rooted, modern) and _sync_enabled(
+                app_root / path, relative, modules
             ):
                 return True
     return False
+
+
+def _sync_enabled(filename, relative, modules):
+    # Standard records and fixtures are unconditionally imported. Module
+    # customizations are opt-in, per Frappe's sync_customizations().
+    if len(relative.parts) != 3 or relative.parts[0] not in modules or relative.parts[1] != "custom":
+        return True
+    if not filename.is_file():
+        return True  # The old side of a deletion may have opted in.
+    return bool(json.loads(filename.read_text(encoding="utf-8")).get("sync_on_migrate"))
 
 
 def _pending_patches(frappe, handler):

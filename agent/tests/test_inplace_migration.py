@@ -1,5 +1,6 @@
 import json
 import subprocess
+import tempfile
 import unittest
 from enum import Enum
 from functools import partial
@@ -70,6 +71,19 @@ class MigrationInputTests(unittest.TestCase):
         for path, expected in cases:
             with self.subTest(path=path):
                 self.assertEqual(is_sync_path(path, modules, kinds), expected)
+
+    def test_module_customization_must_opt_in_to_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            apps_root = Path(directory).resolve()
+            package = apps_root / APP / APP
+            self.frappe.get_app_path.return_value = str(package)
+            customization = package / APP / "custom" / "employee.json"
+            customization.parent.mkdir(parents=True)
+            diff = {APP: [str(customization.relative_to(apps_root / APP))]}
+            customization.write_text('{"sync_on_migrate": false}')
+            self.assertFalse(_sync_changes(self.frappe, self.sync, diff, apps_root, False))
+            customization.write_text('{"sync_on_migrate": true}')
+            self.assertTrue(_sync_changes(self.frappe, self.sync, diff, apps_root, False))
 
     def test_pending_even_when_a_patch_was_previously_skipped(self):
         class Phase(Enum):

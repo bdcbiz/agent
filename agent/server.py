@@ -31,6 +31,7 @@ from agent.exceptions import BenchNotExistsException, RegistryDownException
 from agent.job import Job, Step, job, step
 from agent.nfs_handler import NFSHandler
 from agent.patch_handler import run_patches
+from agent.registry_credentials import resolve_registry
 from agent.site import Site
 from agent.utils import get_supervisor_processes_status, is_registry_healthy
 
@@ -156,6 +157,7 @@ class Server(Base):
         registry,
         mounts=None,
     ):
+        registry = resolve_registry(registry, self.directory)
         self.docker_login(registry)
         self.bench_init(name, bench_config, registry)
         bench = Bench(name, self, mounts=mounts)
@@ -261,9 +263,24 @@ class Server(Base):
 
     @step("Push Images to Registry")
     def _push_images_to_registry(self, images: list[str], registry_settings: dict[str, str]) -> None:
-        self.docker_login(registry_settings)
+        registry = resolve_registry(registry_settings, self.directory)
+        endpoint = registry["url"].split("://")[-1].rstrip("/") + "/"
+        if any(not image.startswith(endpoint) for image in images):
+            raise ValueError("Docker push destination does not match the configured registry")
+        self.docker_login(registry)
         for image in images:
-            self.execute(f"docker push {shlex.quote(image)}")
+            try:
+                subprocess.run(
+                    ["docker", "push", "--", image],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    cwd=self.directory,
+                    check=True,
+                )
+            except (OSError, subprocess.CalledProcessError):
+                raise AgentException(
+                    {"command": "docker push", "status": "Failure", "output": "Docker image push failed"}
+                ) from None
 
     @job("Remove Redis Localhost Bind", write_scope="server")
     def remove_redis_localhost_bind(self):
@@ -383,7 +400,7 @@ class Server(Base):
     ):
         if not is_primary:
             # Don't need to pull images on primary server
-            self.docker_login(registry_settings)
+            self.docker_login(resolve_registry(registry_settings, self.directory))
         for _, bench in self.benches.items():
             bench.generate_supervisor_config()  # Should set gunicorn access log if it does not exist
             bench.start(secondary_server_private_ip=secondary_server_private_ip)
@@ -724,7 +741,7 @@ class Server(Base):
 
     @step("Pull Docker Images")
     def _pull_docker_images(self, image_tags: list[str], registry: dict[str, str]) -> None:
-        self.docker_login(registry)
+        self.docker_login(resolve_registry(registry, self.directory))
 
         for image_tag in image_tags:
             command = f"docker pull {shlex.quote(image_tag)}"

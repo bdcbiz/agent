@@ -1606,6 +1606,8 @@ def get_status_from_rq(job, redis):
 
 
 def to_dict(model):  # noqa: C901
+    from agent.registry_credentials import scrub_job_response
+
     redis = connection()
     nginx_reload_manager = NginxReloadManager()
     if isinstance(model, JobModel):
@@ -1657,7 +1659,7 @@ def to_dict(model):  # noqa: C901
                 job["status"] = "Failure"
     else:
         job = list(map(model_to_dict, model))
-    return job
+    return scrub_job_response(job)
 
 
 @application.route("/jobs")

@@ -6,6 +6,7 @@ import logging
 import os
 import traceback
 from contextlib import nullcontext
+from inspect import Parameter, signature
 from typing import TYPE_CHECKING
 
 import wrapt
@@ -149,7 +150,7 @@ class Job(Action):
     def stop(self):
         send_stop_job_command(self.redis, self.job.get_id())
         self.job.refresh()
-        self.model.data = json.dumps(self.job.to_dict(), default=str)
+        self.model.data = json.dumps({"status": "stopped"})
         self.model.status = "Failure"
         self.end()
 
@@ -272,11 +273,28 @@ def _write_reservation(scope, instance):
     raise ValueError(f"Unknown Agent job write scope: {scope}")
 
 
+def registry_job_arguments(wrapped, args, kwargs):
+    # Bind by name so both positional and keyword callers are protected before
+    # either SQLite or RQ receives the arguments.
+    from agent.registry_credentials import REGISTRY_FIELDS, registry_reference
+
+    spec = signature(wrapped)
+    if not any(name in spec.parameters for name in REGISTRY_FIELDS):
+        return args, kwargs
+    bound = spec.bind(*args, **kwargs)
+    for name in REGISTRY_FIELDS:
+        parameter = spec.parameters.get(name)
+        if parameter and (bound.arguments.get(name) is not None or parameter.default is Parameter.empty):
+            bound.arguments[name] = registry_reference(bound.arguments.get(name))
+    return bound.args, bound.kwargs
+
+
 def job(name: str, priority="default", timeout=None, on_success=None, on_failure=None, *, write_scope=None):
     @wrapt.decorator
     def wrapper(wrapped, instance: Base, args, kwargs):
         from agent.base import AgentException
 
+        args, kwargs = registry_job_arguments(wrapped, args, kwargs)
         if get_current_job(connection=connection()):
             instance.job_record.start()
             try:

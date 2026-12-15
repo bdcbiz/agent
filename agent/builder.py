@@ -32,6 +32,12 @@ from agent.build_queue import remote_build_queue
 from agent.build_utils.validations import check_python_syntax, get_package_manager_files
 from agent.exceptions import AgentException, RegistryDownException
 from agent.job import Job, Step, job, step
+from agent.registry_credentials import (
+    credential_patterns,
+    redact_output,
+    registry_reference,
+    resolve_registry,
+)
 from agent.utils import is_registry_healthy
 
 if TYPE_CHECKING:
@@ -626,7 +632,7 @@ class ImageBuilder(Base, JobMixin):
         # Image push params
         self.image_repository = image_repository
         self.image_tag = image_tag
-        self.registry = registry
+        self.registry = registry_reference(registry)
         if platform not in ("arm64", "x86_64"):
             raise ValueError(f"Invalid platform '{platform}'")
         self.platform = platform
@@ -753,25 +759,25 @@ class ImageBuilder(Base, JobMixin):
         """Wait for registry to recover after restart"""
         time.sleep(60)
 
+    def registry_auth(self):
+        return resolve_registry(self.registry, os.path.dirname(self.config_file))
+
     @step("Push Docker Image")
     def _push_docker_image(self):
         max_retries = 3
+        registry = self.registry_auth()
         environment = os.environ.copy()
         client = docker.from_env(environment=environment, timeout=5 * 60)
 
         for attempt in range(max_retries):
             self.output["push"].append({"id": "Retry", "output": "", "status": f"Success {attempt}"})
             try:
-                if not is_registry_healthy(
-                    self.registry["url"], self.registry["username"], self.registry["password"]
-                ):
+                if not is_registry_healthy(registry["url"], registry["username"], registry["password"]):
                     raise RegistryDownException("Registry is currently down")
 
-                self._push_image(client)
+                self._push_image(client, registry)
 
-                if not is_registry_healthy(
-                    self.registry["url"], self.registry["username"], self.registry["password"]
-                ):
+                if not is_registry_healthy(registry["url"], registry["username"], registry["password"]):
                     raise RegistryDownException("Registry became unhealthy after push")
 
                 return self.output["push"]
@@ -785,25 +791,12 @@ class ImageBuilder(Base, JobMixin):
 
             except Exception:
                 self._publish_throttled_output(True)
-                raise
+                raise RuntimeError("Docker image push failed") from None
 
         return None
 
-    def _push_image(self, client):
-        auth_config = {
-            "username": self.registry["username"],
-            "password": self.registry["password"],
-            "serveraddress": self.registry["url"],
-        }
-        for line in client.images.push(
-            self.image_repository,
-            self.image_tag,
-            stream=True,
-            decode=True,
-            auth_config=auth_config,
-        ):
-            self.output["push"].append(line)
-            self._publish_throttled_output(False)
+    def _push_image(self, client, registry):
+        _push_registry_image(self, client, registry)
 
     def _publish_throttled_output(self, flush: bool):
         if flush:
@@ -878,7 +871,7 @@ class PatchImageBuilder(Base, JobMixin):
         self.image_repository = image_repository
         self.image_tag = image_tag
         self.no_push = no_push
-        self.registry = registry
+        self.registry = registry_reference(registry)
         self.patch_build_app_instructions = patch_build_app_instructions
         self.container_name = f"patch-build-{build_name}"
         self.output: Output = {"build": [], "push": []}
@@ -902,12 +895,7 @@ class PatchImageBuilder(Base, JobMixin):
     @step("Start Base Container")
     def _start_base_container(self):
         """Docker login and pull base image"""
-        self.execute(
-            f"docker login "
-            f"-u {self.registry['username']} "
-            f"-p {self.registry['password']} "
-            f"{self.registry['url']}"
-        )
+        self.docker_login(resolve_registry(self.registry, os.getcwd()))
         self.execute(f"docker pull {self.base_image}")
         self.execute(f"docker run -d --name {self.container_name} {self.base_image} tail -f /dev/null")
 
@@ -989,27 +977,37 @@ class PatchImageBuilder(Base, JobMixin):
     def _push_patch_image(self):
         environment = os.environ.copy()
         client = docker.from_env(environment=environment, timeout=5 * 60)
-        auth_config = {
-            "username": self.registry["username"],
-            "password": self.registry["password"],
-            "serveraddress": self.registry["url"],
-        }
-        for line in client.images.push(
-            self.image_repository,
-            self.image_tag,
-            stream=True,
-            decode=True,
-            auth_config=auth_config,
-        ):
-            self.output["push"].append(line)
-            self._publish_throttled_output(False)
-
+        _push_registry_image(self, client, resolve_registry(self.registry, os.getcwd()))
         self._publish_throttled_output(True)
         return self.output["push"]
 
     def _cleanup_container(self):
         with contextlib.suppress(Exception):
             self.execute(f"docker rm -f {self.container_name}")
+
+
+def _push_registry_image(builder, client, registry):
+    destination, slash, _ = builder.image_repository.partition("/")
+    if not slash or destination != registry["url"].split("://")[-1].rstrip("/"):
+        raise RuntimeError("Docker push destination does not match the configured registry")
+    patterns = credential_patterns(registry)
+    auth = {
+        "username": registry["username"],
+        "password": registry["password"],
+        "serveraddress": registry["url"],
+    }
+    try:
+        for line in client.images.push(
+            builder.image_repository, builder.image_tag, stream=True, decode=True, auth_config=auth
+        ):
+            if not isinstance(line, dict) or line.get("error") or line.get("errorDetail"):
+                raise RuntimeError
+            builder.output["push"].append(redact_output(line, patterns))
+            builder._publish_throttled_output(False)
+    except Exception:
+        builder.output["push"].append({"status": "Docker image push failed"})
+        builder._publish_throttled_output(True)
+        raise RuntimeError("Docker image push failed") from None
 
 
 def get_clone_directory():

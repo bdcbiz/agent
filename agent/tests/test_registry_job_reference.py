@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -139,7 +140,48 @@ class RegistryJobReferenceTest(unittest.TestCase):
             ]
         )
         _push_registry_image(builder, client, LEGACY)
-        self.assertEqual(builder.output["push"], [{"id": "abc123def456", "status": "Pushed"}])
+        self.assertEqual(builder.output["push"], [{"id": "layer-1", "status": "Pushed"}])
+
+    def test_hex_layer_ids_are_local_and_stable_per_attempt(self):
+        for credential in ("a" * 12, "b" * 64):
+            for failure in (False, True):
+                with self.subTest(length=len(credential), failure=failure):
+                    builder = self.push_fixture()
+                    client = Mock()
+                    events = [
+                        {"id": credential, "status": "Pushing"},
+                        {"id": "abc123def456", "status": "Waiting"},
+                        {"id": credential, "status": "Pushed"},
+                    ]
+                    if failure:
+                        events.append({"error": "unexpected EOF"})
+                    client.images.push.return_value = iter(events)
+                    if failure:
+                        with self.assertRaises(RegistryPushFailure):
+                            _push_registry_image(builder, client, LEGACY)
+                    else:
+                        _push_registry_image(builder, client, LEGACY)
+                    self.assertEqual(
+                        builder.output["push"][:3],
+                        [
+                            {"id": "layer-1", "status": "Pushing"},
+                            {"id": "layer-2", "status": "Waiting"},
+                            {"id": "layer-1", "status": "Pushed"},
+                        ],
+                    )
+                    self.assertNotIn(credential, json.dumps(builder.output))
+                    client.images.push.return_value = iter([{"id": credential, "status": "Pushing"}])
+                    _push_registry_image(builder, client, LEGACY)
+                    self.assertEqual(builder.output["push"][-1]["id"], "layer-1")
+
+    def test_hex_credential_never_reaches_progress_job_or_step(self):
+        for kind in (ImageBuilder, PatchImageBuilder):
+            for credential in ("a" * 12, "b" * 64):
+                for failure in (False, True):
+                    with self.subTest(kind=kind.__name__, length=len(credential), failure=failure):
+                        self.assert_persisted_push_failure(
+                            kind, credential, (credential,), layer_id=credential, failure=failure
+                        )
 
     def test_transport_and_http_classes_do_not_copy_upstream_text(self):
         response = requests.Response()
@@ -207,7 +249,7 @@ class RegistryJobReferenceTest(unittest.TestCase):
                 with self.subTest(kind=kind.__name__, sample_index=samples.index(sample)):
                     self.assert_persisted_push_failure(kind, sample, markers)
 
-    def assert_persisted_push_failure(self, kind, sample, markers):
+    def assert_persisted_push_failure(self, kind, sample, markers, layer_id="abc123def456", failure=True):
         builder = kind.__new__(kind)
         Base.__init__(builder)
         builder._job_context = JobContext()
@@ -216,7 +258,8 @@ class RegistryJobReferenceTest(unittest.TestCase):
         builder.image_tag = "latest"
         builder.no_push = False
         builder.build_failed = False
-        builder.registry_auth = Mock(return_value=LEGACY)
+        registry = {**LEGACY, "password": layer_id} if layer_id != "abc123def456" else LEGACY
+        builder.registry_auth = Mock(return_value=registry)
         builder.context_manager = Mock(clone_instructions=[])
         builder.validation_manager = Mock()
         builder.build_directory = "/synthetic"
@@ -228,14 +271,13 @@ class RegistryJobReferenceTest(unittest.TestCase):
         builder._commit_patch_image = Mock()
         builder._cleanup_container = Mock()
         progress = []
+        builder.last_published = datetime.min
         builder.update_redis = lambda: progress.append(json.loads(builder.data["output"]))
         client = Mock()
-        client.images.push.return_value = iter(
-            [
-                {"id": "abc123def456", "status": "Pushing", "progress": sample},
-                {"errorDetail": {"code": 503, "message": sample}, "error": sample},
-            ]
-        )
+        events = [{"id": layer_id, "status": "Pushing", "progress": sample}]
+        if failure:
+            events.append({"errorDetail": {"code": 503, "message": sample}, "error": sample})
+        client.images.push.return_value = iter(events)
         database = SqliteDatabase(":memory:")
         with ExitStack() as contexts:
             contexts.enter_context(database.bind_ctx([JobModel, StepModel]))
@@ -246,22 +288,30 @@ class RegistryJobReferenceTest(unittest.TestCase):
             contexts.enter_context(patch("agent.builder.is_registry_healthy", return_value=True))
             database.create_tables([JobModel, StepModel])
             builder.job_record.model = JobModel.create(name="fixture", status="Pending")
-            with self.assertRaises(RegistryPushFailure) as caught:
-                if kind is ImageBuilder:
-                    builder.run_remote_builder()
-                else:
-                    builder.run_patch_build()
+            run = builder.run_remote_builder if kind is ImageBuilder else builder.run_patch_build
+            if failure:
+                with self.assertRaises(RegistryPushFailure) as caught:
+                    run()
+            else:
+                run()
             job_row = JobModel.get_by_id(builder.job_record.model.id)
             step_row = StepModel.get(StepModel.job == job_row)
-            diagnosis = {"stage": "push", "classification": "http_5xx", "http_status": 503}
-            self.assertEqual(job_row.status, "Failure")
-            self.assertEqual(step_row.status, "Failure")
-            self.assertEqual(json.loads(job_row.data), {"push_failure": diagnosis})
-            self.assertEqual(json.loads(step_row.data), {"push_failure": diagnosis})
-            self.assertEqual(caught.exception.data, {"push_failure": diagnosis})
-            self.assertTrue(caught.exception.__suppress_context__)
-            self.assertEqual(progress[-1]["push"][-1]["push_failure"], diagnosis)
-            serialized = json.dumps(progress) + job_row.data + step_row.data + str(caught.exception)
+            if failure:
+                diagnosis = {"stage": "push", "classification": "http_5xx", "http_status": 503}
+                self.assertEqual(job_row.status, "Failure")
+                self.assertEqual(step_row.status, "Failure")
+                self.assertEqual(json.loads(job_row.data), {"push_failure": diagnosis})
+                self.assertEqual(json.loads(step_row.data), {"push_failure": diagnosis})
+                self.assertEqual(caught.exception.data, {"push_failure": diagnosis})
+                self.assertTrue(caught.exception.__suppress_context__)
+                self.assertEqual(progress[-1]["push"][-1]["push_failure"], diagnosis)
+            else:
+                self.assertEqual(job_row.status, "Success")
+                self.assertEqual(step_row.status, "Success")
+            self.assertTrue(any(item.get("id") == "layer-1" for item in progress[-1]["push"]))
+            serialized = json.dumps(progress) + job_row.data + step_row.data
+            if failure:
+                serialized += str(caught.exception)
             for marker in markers:
                 self.assertNotIn(marker, serialized)
 

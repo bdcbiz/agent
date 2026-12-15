@@ -1068,13 +1068,15 @@ def _fail_registry_push(builder, stage, *, exc=None, event=None):
 PUSH_LAYER_STATES = {"Preparing", "Waiting", "Pushing", "Pushed", "Layer already exists", "Mounted"}
 
 
-def _push_progress(line):
+def _push_progress(line, layers):
     layer, status = line.get("id"), line.get("status")
     if not isinstance(layer, str) or not re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{64})", layer):
         return None
     if not isinstance(status, str) or status not in PUSH_LAYER_STATES:
         return None
-    return {"id": layer, "status": status}
+    if layer not in layers:
+        layers[layer] = f"layer-{len(layers) + 1}"
+    return {"id": layers[layer], "status": status}
 
 
 def _push_registry_image(builder, client, registry):
@@ -1086,6 +1088,7 @@ def _push_registry_image(builder, client, registry):
         "password": registry["password"],
         "serveraddress": registry["url"],
     }
+    layers = {}
     try:
         for line in client.images.push(
             builder.image_repository, builder.image_tag, stream=True, decode=True, auth_config=auth
@@ -1094,7 +1097,7 @@ def _push_registry_image(builder, client, registry):
                 _fail_registry_push(builder, PushStage.PUSH)
             if line.get("error") or line.get("errorDetail"):
                 _fail_registry_push(builder, PushStage.PUSH, event=line)
-            if progress := _push_progress(line):
+            if progress := _push_progress(line, layers):
                 builder.output["push"].append(progress)
                 with contextlib.suppress(Exception):
                     builder._publish_throttled_output(False)

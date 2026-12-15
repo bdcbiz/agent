@@ -25,12 +25,10 @@ from agent.database_server import DatabaseServer
 from agent.exceptions import BenchNotExistsException, SiteNotExistsException
 from agent.inplace_receipt import (
     ReceiptRefused,
-    ReceiptStore,
+    guarded_receipt_store,
     hold_bench_write,
-    hold_server_scope,
     hold_server_writes,
     validate_request,
-    verify_bench_root,
 )
 from agent.job import Job as AgentJob
 from agent.job import JobModel, connection
@@ -1984,10 +1982,8 @@ def finalize_guarded_update(bench: str):
 @application.route("/benches/<string:bench>/guarded_site_state", methods=["GET"])
 def guarded_site_state(bench: str):
     target = Server().benches[bench]
-    with hold_server_scope(target.server):
-        verify_bench_root(target)
-        with ReceiptStore(target.directory).lock():
-            return {"maintenance": target.guarded_site_state(sorted(target.sites))}
+    with guarded_receipt_store(target) as ledger, ledger.lock():
+        return {"maintenance": target.guarded_site_state(sorted(target.sites))}
 
 
 @application.route("/benches/<string:bench>/guarded_recovery_handoff", methods=["POST"])

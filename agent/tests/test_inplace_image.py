@@ -36,6 +36,13 @@ RUN = subprocess.run
 
 
 class TestAppContent(unittest.TestCase):
+    def setUp(self):
+        # Image tests exercise Docker separately. Receipt storage's own
+        # mount and lock boundary is verified in test_inplace_receipt_safety.
+        audit = patch("agent.inplace_receipt.audit_receipt_mounts")
+        audit.start()
+        self.addCleanup(audit.stop)
+
     @classmethod
     def setUpClass(cls):
         # CI normally uses its own Python; the local matrix also exercises a
@@ -224,9 +231,9 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
 
         with patch("agent.inplace_image.subprocess.run", side_effect=docker), patch(
             "agent.inplace_image._docker_app_stream", side_effect=partial(self.stream, copy)
-        ), patch("agent.inplace_proof_cache._writable_sources", return_value=writable_sources), patch(
-            "agent.inplace_proof_cache._host_mount_points", return_value=()
-        ), patch("agent.inplace_proof_cache._local_docker_socket", return_value=Path(sys.executable)):
+        ), patch("agent.inplace_mounts._mount_sources", return_value=writable_sources), patch(
+            "agent.inplace_mounts._host_mount_points", return_value=()
+        ), patch("agent.inplace_mounts._local_docker_socket", return_value=Path(sys.executable)):
             if verify_restored is not None:
                 return verify_rollback_app_content(str(BENCH), container_id, verify_restored)
             return verify_app_content(
@@ -347,7 +354,8 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
                 dump.write("CREATE TABLE release (revision TEXT); INSERT INTO release VALUES ('baseline');")
             original_snapshot = database.read_bytes()
             store = ReceiptStore(root)
-            self.verify(source, source, cache_directory=store.root)
+            with store.lock():
+                self.verify(source, source, cache_directory=store.root)
 
             def baseline():
                 runtime = {"image_id": IMAGE}
@@ -394,25 +402,18 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
             with self.assertRaisesRegex(ReceiptRefused, "does not use the receipt image"):
                 self.verify(source, source, container_id=RESTORED_CONTAINER, verify_restored=wrong_image)
 
-    def test_writable_bind_refuses_guarded_preflight(self):
+    def test_cache_exposure_cannot_allow_a_forged_warm_image_proof(self):
         source = {SOURCE_PATH: self.source}
+        changed = {SOURCE_PATH: self.stale_source}
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            cache = root / "bench" / "proof"
-            cache.mkdir(parents=True, mode=0o700)
-            self.verify(source, source, cache_directory=cache)
-            for exposed in (root, cache.parent, cache, cache / "app-image-proof"):
-                copied = []
-                refused = self.assertRaisesRegex(ReceiptRefused, "exposes the guarded receipt directory")
-                with self.subTest(source=exposed), refused:
-                    self.verify(
-                        source, source, cache_directory=cache, writable_sources=[exposed], copied=copied
-                    )
-                self.assertEqual(copied, [])
-            changed = {SOURCE_PATH: self.stale_source}
+            cache = Path(directory).resolve()
             self.verify(changed, changed, cache_directory=cache)
-            with self.assertRaisesRegex(ReceiptRefused, "exposes the guarded receipt directory"):
-                self.verify(source, changed, cache_directory=cache, writable_sources=[cache.parent])
+            copied = []
+            with self.assertRaisesRegex(ReceiptRefused, "Running app files differ"):
+                self.verify(
+                    source, changed, cache_directory=cache, writable_sources=[cache.parent], copied=copied
+                )
+            self.assertEqual(copied, [IMAGE_CONTAINER, LIVE_CONTAINER])
 
     def test_cached_digest_preserves_the_bytecode_comparison(self):
         base = {SOURCE_PATH: self.source, self.cache: self.stale}

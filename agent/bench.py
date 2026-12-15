@@ -36,10 +36,8 @@ from agent.inplace_image import (
 )
 from agent.inplace_receipt import (
     ReceiptRefused,
-    ReceiptStore,
-    hold_server_scope,
+    guarded_receipt_store,
     site_digests,
-    verify_bench_root,
 )
 from agent.inplace_recovery import baseline_path
 from agent.inplace_recovery import start as start_recovery_baseline
@@ -1477,23 +1475,16 @@ print(json.dumps(states))
             return verified
 
         try:
-            with hold_server_scope(self.server):
-                verify_bench_root(self)
-                ledger = ReceiptStore(self.directory)
-                with ledger.update(request, preflight) as receipt:
-                    entered = True
-                    changed = set(receipt["runtime"]["changed_apps"])
-                    self._perform_guarded_update(
-                        request, [app for app in apps if app["app"] in changed], ledger, receipt
-                    )
-                    if not all(
-                        self._guarded_maintenance(
-                            request["sites"], receipt["runtime"]["container_id"]
-                        ).values()
-                    ):
-                        raise RuntimeError(
-                            "Site maintenance did not remain in force after the guarded update"
-                        )
+            with guarded_receipt_store(self) as ledger, ledger.update(request, preflight) as receipt:
+                entered = True
+                changed = set(receipt["runtime"]["changed_apps"])
+                self._perform_guarded_update(
+                    request, [app for app in apps if app["app"] in changed], ledger, receipt
+                )
+                if not all(
+                    self._guarded_maintenance(request["sites"], receipt["runtime"]["container_id"]).values()
+                ):
+                    raise RuntimeError("Site maintenance did not remain in force after the guarded update")
             return {"guarded_outcome": "awaiting_verification"}
         except ReceiptRefused as error:
             if entered:
@@ -1558,9 +1549,8 @@ print(json.dumps(states))
                     self.sites[name]._disable_maintenance_mode()
 
         try:
-            with hold_server_scope(self.server):
-                verify_bench_root(self)
-                return ReceiptStore(self.directory).finalize(request, verify_runtime, restore)
+            with guarded_receipt_store(self) as ledger:
+                return ledger.finalize(request, verify_runtime, restore)
         finally:
             self.__dict__.pop("_guarded_container_id", None)
 
@@ -1826,9 +1816,8 @@ print(json.dumps(states))
 
     @job("Guarded Recovery Evidence")
     def guarded_recovery_handoff(self, request):
-        with hold_server_scope(self.server):
-            verify_bench_root(self)
-            return ReceiptStore(self.directory).handoff(
+        with guarded_receipt_store(self) as ledger:
+            return ledger.handoff(
                 request,
                 lambda names: self.validate_inplace_baselines(
                     [self.sites[name] for name in names], request["update_id"]

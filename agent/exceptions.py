@@ -32,3 +32,7 @@ class InvalidSiteConfigException(AgentException):
 class RegistryDownException(Exception):
     def __init__(self, data):
         self.data = data
+
+
+class ReceiptRefused(RuntimeError):
+    pass

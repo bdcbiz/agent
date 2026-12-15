@@ -1,9 +1,11 @@
 import base64
+import gzip
 import hashlib
 import io
 import json
 import os
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -12,12 +14,14 @@ import tempfile
 import time
 import unittest
 from contextlib import contextmanager
+from decimal import Decimal
 from functools import partial
+from math import floor
 from pathlib import Path, PurePosixPath
 from unittest.mock import Mock, patch
 
-from agent.inplace_image import verify_app_content
-from agent.inplace_receipt import ReceiptRefused, ReceiptStore
+from agent.inplace_image import APP_TREE_PROOF_VERSION, verify_app_content, verify_rollback_app_content
+from agent.inplace_receipt import ReceiptRefused, ReceiptStore, site_digests
 
 BENCH = PurePosixPath("/bench")
 IMAGE = "sha256:" + "2" * 64
@@ -73,7 +77,7 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
         tag, contents = json.loads(result.stdout)
         return tag, base64.b64decode(contents)
 
-    def archive(self, output, files, links):
+    def archive(self, output, files, links, mtimes):
         paths = {PurePosixPath("apps") / name for name in files.keys() | links.keys()}
         dirs = {parent for path in paths for parent in path.parents if parent != PurePosixPath(".")}
         with tarfile.open(fileobj=output, mode="w") as archive:
@@ -83,7 +87,7 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
                 archive.addfile(member)
             for name, content in files.items():
                 member = tarfile.TarInfo(f"apps/{name}")
-                member.mtime = SOURCE_MTIME
+                member.mtime = floor(Decimal(mtimes.get(name, SOURCE_MTIME)))
                 member.size = len(content)
                 archive.addfile(member, io.BytesIO(content))
             for name, target in links.items():
@@ -116,6 +120,42 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
             with tarfile.open(fileobj=output, mode="r|") as archive:
                 yield archive
 
+    @staticmethod
+    def inspect_fixture(command, state, container_id, verifier_image, verifier_writable):
+        if command[-1] == container_id and "StartedAt" in command[-2]:
+            return Mock(stdout=json.dumps([container_id, IMAGE, True, "start", []]))
+        if command[-1] != PROOF_CONTAINER:
+            return Mock(stdout="null" if command[-1] == container_id else "[]")
+        return Mock(
+            stdout=json.dumps(
+                [
+                    verifier_image,
+                    True,
+                    "none",
+                    [
+                        {
+                            "Type": "bind",
+                            "Source": str(state["staged"]),
+                            "Destination": "/guarded-bytecode",
+                            "RW": verifier_writable,
+                        }
+                    ],
+                ]
+            )
+        )
+
+    def fixture_start(self, state, verifier_image, verifier_writable, snapshot_competitor, command, **kwargs):
+        if command[-1] == IMAGE_CONTAINER:
+            return Mock()
+        self.assertEqual(command[-1], PROOF_CONTAINER)
+        self.assertEqual(verifier_image, IMAGE)
+        self.assertFalse(verifier_writable)
+        staged = state["staged"]
+        self.assertEqual((staged / "0" / "teachers.py").read_bytes(), self.source)
+        if snapshot_competitor:
+            (staged / "0" / "teachers.so").touch()
+        return RUN([*self.bench_python, *state["flags"][:-1], str(staged)], **kwargs)
+
     def verify(
         self,
         committed,
@@ -130,58 +170,50 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
         cache_directory=None,
         progress=None,
         copied=None,
+        mtimes=None,
+        verify_restored=None,
+        loader_evidence=None,
+        writable_sources=(),
     ):
         state = {}
         copied = [] if copied is None else copied
-
-        def inspect(command):
-            if command[-1] != PROOF_CONTAINER:
-                return Mock(stdout="null" if command[-1] == container_id else "[]")
-            return Mock(
-                stdout=json.dumps(
-                    [
-                        verifier_image,
-                        True,
-                        "none",
-                        [
-                            {
-                                "Type": "bind",
-                                "Source": str(state["staged"]),
-                                "Destination": "/guarded-bytecode",
-                                "RW": verifier_writable,
-                            }
-                        ],
-                    ]
-                )
-            )
-
-        def start(command, **kwargs):
-            self.assertEqual(command[-1], PROOF_CONTAINER)
-            self.assertEqual(verifier_image, IMAGE)
-            self.assertFalse(verifier_writable)
-            staged = state["staged"]
-            self.assertEqual((staged / "0" / "teachers.py").read_bytes(), self.source)
-            if snapshot_competitor:
-                (staged / "0" / "teachers.so").touch()
-            return RUN([*self.bench_python, *state["flags"][:-1], str(staged)], **kwargs)
+        mtimes = mtimes or {}
 
         def copy(command, **kwargs):
             container = command[2].split(":", 1)[0]
             copied.append(container)
             files = {IMAGE_CONTAINER: committed, container_id: running}[container]
-            self.archive(kwargs["stdout"], files, links or {})
+            self.archive(kwargs["stdout"], files, links or {}, mtimes.get(container, {}))
 
-        def live_path_check(command, **kwargs):
-            # The only live command may check the app path. Never run Python there.
+        def app_metadata(command, **kwargs):
+            self.assertEqual(command[2:4], ["--user", "0:0"])
+            index = command.index("/usr/bin/find")
+            self.assertEqual(command[index + 1], "-P")
+            container = command[index - 1]
+            files = {IMAGE_CONTAINER: committed, container_id: running}[container]
+            fields = []
+            for name, data in files.items():
+                mtime = str(mtimes.get(container, {}).get(name, SOURCE_MTIME))
+                fields.extend([name, mtime if "." in mtime else f"{mtime}.0000000000", str(len(data))])
+            return Mock(stdout=("\0".join(fields) + ("\0" if fields else "")).encode())
+
+        def app_exec(command, **kwargs):
+            # Only filesystem paths and metadata are observed. Never run Python there.
+            if command[2] == "--user":
+                return app_metadata(command, **kwargs)
             self.assertEqual(command[2:5], [container_id, "sh", "-ec"])
             return Mock()
 
         handlers = {
             "cp": copy,
             "create": lambda command, **kwargs: self.create_verifier(command, state),
-            "container": lambda command, **kwargs: inspect(command),
-            "start": start,
-            "exec": live_path_check,
+            "container": lambda command, **kwargs: self.inspect_fixture(
+                command, state, container_id, verifier_image, verifier_writable
+            ),
+            "start": partial(
+                self.fixture_start, state, verifier_image, verifier_writable, snapshot_competitor
+            ),
+            "exec": app_exec,
             "rm": lambda command, **kwargs: Mock(),
         }
 
@@ -190,13 +222,18 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
 
         with patch("agent.inplace_image.subprocess.run", side_effect=docker), patch(
             "agent.inplace_image._docker_app_stream", side_effect=partial(self.stream, copy)
-        ):
+        ), patch("agent.inplace_proof_cache._writable_sources", return_value=writable_sources), patch(
+            "agent.inplace_proof_cache._host_mount_points", return_value=()
+        ), patch("agent.inplace_proof_cache._local_docker_socket", return_value=Path(sys.executable)):
+            if verify_restored is not None:
+                return verify_rollback_app_content(str(BENCH), container_id, verify_restored)
             return verify_app_content(
                 str(BENCH),
                 container_id,
                 [],
                 IMAGE,
                 bytecode_evidence=evidence,
+                loader_evidence=loader_evidence,
                 cache_directory=cache_directory,
                 progress=progress,
             )
@@ -205,7 +242,7 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
         source = {SOURCE_PATH: self.source}
         copied = []
         with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory)
+            cache = Path(directory).resolve()
             cold = self.verify(source, source, cache_directory=cache, copied=copied)
             self.assertEqual(copied, [IMAGE_CONTAINER, LIVE_CONTAINER])
             copied.clear()
@@ -221,12 +258,16 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
     def test_cache_key_changes_and_corruption_take_the_full_path(self):
         source = {SOURCE_PATH: self.source}
         with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory)
+            cache = Path(directory).resolve()
             self.verify(source, source, cache_directory=cache)
             record = cache / "app-image-proof"
             original = json.loads(record.read_text())
-            other_key = {"key": ["sha256:" + "9" * 64, *original["key"][1:]], "digest": original["digest"]}
-            cases = [("{invalid", 1), (json.dumps(other_key), 1), (json.dumps(original), 99)]
+            other_key = {"key": ["sha256:" + "9" * 64, *original["key"][1:]], "proof": original["proof"]}
+            cases = [
+                ("{invalid", APP_TREE_PROOF_VERSION),
+                (json.dumps(other_key), APP_TREE_PROOF_VERSION),
+                (json.dumps(original), APP_TREE_PROOF_VERSION + 1),
+            ]
             for data, proof_version in cases:
                 with self.subTest(data=data, proof_version=proof_version):
                     record.write_text(data)
@@ -235,12 +276,147 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
                         self.verify(source, source, cache_directory=cache, copied=copied)
                     self.assertIn(IMAGE_CONTAINER, copied)
 
+    def test_importable_timestamp_drift_is_refused_with_cold_and_warm_cache(self):
+        same_size_old = self.source.replace(b"revision = 2", b"revision = 1")
+        _, stale = self.build_cache(same_size_old, STALE_MTIME)
+        files = {SOURCE_PATH: self.source, self.cache: stale}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "teachers.py"
+            source.write_bytes(self.source)
+            bytecode = root / "__pycache__" / self.cache_name
+            bytecode.parent.mkdir()
+            bytecode.write_bytes(stale)
+
+            def import_revision(mtime):
+                ns = int(Decimal(mtime) * 1_000_000_000)
+                os.utime(source, ns=(ns, ns))
+                return RUN(
+                    [
+                        *self.bench_python,
+                        "-I",
+                        "-S",
+                        "-B",
+                        "-c",
+                        "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "import teachers; print(teachers.revision)",
+                        str(root),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                ).stdout.strip()
+
+            same_tar_second = STALE_MTIME - 1
+            cold = f"{same_tar_second}.200000000"
+            rounded_up = f"{same_tar_second}.999999999"
+            self.assertEqual(import_revision(cold), "2")
+            self.assertEqual(import_revision(rounded_up), "1")
+            baseline = {IMAGE_CONTAINER: {SOURCE_PATH: cold}, LIVE_CONTAINER: {SOURCE_PATH: cold}}
+            drift = {**baseline, LIVE_CONTAINER: {SOURCE_PATH: rounded_up}}
+            for warm in (False, True):
+                with self.subTest(warm=warm), tempfile.TemporaryDirectory(dir=root) as directory:
+                    cache = Path(directory)
+                    if warm:
+                        self.verify(files, files, cache_directory=cache, mtimes=baseline)
+                    with self.assertRaisesRegex(ReceiptRefused, "Running app file metadata differs"):
+                        self.verify(files, files, mtimes=drift, cache_directory=cache)
+
+    def test_receipt_from_warm_cache_verifies_on_independent_restore(self):
+        source = {SOURCE_PATH: self.source}
+        copied, stages = [], []
+        payload = {
+            "version": 3,
+            "update_id": "b" * 32,
+            "issued_at": int(time.time()),
+            "sites": ["portal.test"],
+            "previous_image": IMAGE,
+            "image": "updated",
+            "mounts": [],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            site = root / "portal.test"
+            site.mkdir()
+            (site / "previous_tables.json").write_text('["tabExample"]')
+            database = site / "database.sql.gz"
+            with gzip.open(database, "wt") as dump:
+                dump.write("CREATE TABLE release (revision TEXT); INSERT INTO release VALUES ('baseline');")
+            original_snapshot = database.read_bytes()
+            store = ReceiptStore(root)
+            self.verify(source, source, cache_directory=store.root)
+
+            def baseline():
+                runtime = {"image_id": IMAGE}
+                self.verify(
+                    source,
+                    source,
+                    cache_directory=store.root,
+                    loader_evidence=runtime,
+                    progress=stages.append,
+                    copied=copied,
+                )
+                return runtime
+
+            def snapshots(sites):
+                return {name: site_digests(root / name, []) for name in sites}
+
+            failure = self.assertRaisesRegex(RuntimeError, "fixture release failed")
+            with failure, store.update(payload, baseline) as record:
+                store.seal(record, snapshots(payload["sites"]))
+                raise RuntimeError("fixture release failed")
+            self.assertEqual(copied, [LIVE_CONTAINER])
+            self.assertIn("Saved image proof cache hit", stages)
+
+            database.write_bytes(b"changed database snapshot")
+            with self.assertRaisesRegex(ReceiptRefused, "baseline digests changed"):
+                store.handoff(payload, snapshots)
+            database.write_bytes(original_snapshot)
+            runtime = store.handoff(payload, snapshots)["runtime"]
+            restored_database = sqlite3.connect(root / "independent.sqlite")
+            self.addCleanup(restored_database.close)
+            with gzip.open(database, "rt") as dump:
+                restored_database.executescript(dump.read())
+            self.assertEqual(
+                restored_database.execute("SELECT revision FROM release").fetchone(), ("baseline",)
+            )
+            (store.root / "app-image-proof").unlink()
+            copied.clear()
+            result = self.verify(
+                source, source, container_id=RESTORED_CONTAINER, verify_restored=runtime, copied=copied
+            )
+            self.assertEqual(copied, [IMAGE_CONTAINER, RESTORED_CONTAINER])
+            self.assertEqual(result["app_tree_loader_sha256"], runtime["app_tree_loader_sha256"])
+            wrong_image = {**runtime, "image_id": "sha256:" + "8" * 64}
+            with self.assertRaisesRegex(ReceiptRefused, "does not use the receipt image"):
+                self.verify(source, source, container_id=RESTORED_CONTAINER, verify_restored=wrong_image)
+
+    def test_writable_bind_disables_warm_proof(self):
+        source = {SOURCE_PATH: self.source}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cache = root / "bench" / "proof"
+            cache.mkdir(parents=True, mode=0o700)
+            self.verify(source, source, cache_directory=cache)
+            for exposed in (root, cache.parent, cache, cache / "app-image-proof"):
+                with self.subTest(source=exposed):
+                    copied = []
+                    self.verify(
+                        source, source, cache_directory=cache, writable_sources=[exposed], copied=copied
+                    )
+                    self.assertEqual(copied, [IMAGE_CONTAINER, LIVE_CONTAINER])
+            changed = {SOURCE_PATH: self.stale_source}
+            self.verify(changed, changed, cache_directory=cache)
+            with self.assertRaisesRegex(ReceiptRefused, "Running app files differ"):
+                self.verify(source, changed, cache_directory=cache, writable_sources=[cache.parent])
+
     def test_cached_digest_preserves_the_bytecode_comparison(self):
         base = {SOURCE_PATH: self.source, self.cache: self.stale}
         live = {**base, self.cache: self.fresh}
         evidence = []
         with tempfile.TemporaryDirectory() as directory:
-            cache = Path(directory)
+            cache = Path(directory).resolve()
             digest = self.verify(base, base, cache_directory=cache)
             self.assertEqual(self.verify(base, live, cache_directory=cache, evidence=evidence), digest)
         self.assertEqual(len(evidence), 1)
@@ -298,6 +474,12 @@ print(json.dumps([importlib.util.cache_from_source(path).rsplit("/", 1)[-1],
                     "path": "apps/" + self.cache,
                     "committed_sha256": hashlib.sha256(self.stale).hexdigest(),
                     "running_sha256": hashlib.sha256(self.fresh).hexdigest(),
+                    "source": {
+                        "path": "apps/" + SOURCE_PATH,
+                        "sha256": hashlib.sha256(self.source).hexdigest(),
+                        "committed_stat": [f"{SOURCE_MTIME}.0000000000", len(self.source)],
+                        "running_stat": [f"{SOURCE_MTIME}.0000000000", len(self.source)],
+                    },
                     "proof": {
                         "loader": "SourceFileLoader",
                         "committed": "stale-timestamp-header",

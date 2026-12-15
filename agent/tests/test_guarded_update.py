@@ -127,7 +127,8 @@ class LegacyCommitBaselineTests(unittest.TestCase):
         elif docker == ("image", "inspect"):
             result = self.inspect_image(args[-1])
         elif args[1] == "create":
-            self.assertIn(args[-1], (self.startup, self.committed))
+            self.assertIn(args[-2], (self.startup, self.committed))
+            self.assertIn("--read-only", args)
             return Mock(stdout=self.reference_container + "\n")
         elif args[1] == "cp":
             container, path = args[2].split(":", 1)
@@ -148,7 +149,11 @@ class LegacyCommitBaselineTests(unittest.TestCase):
                 symlink.linkname = self.app_symlink
                 archive.addfile(symlink)
             return Mock()
-        elif args[1] in ("exec", "rm"):
+        elif args[1] == "exec" and args[2] == "--user":
+            container = args[args.index("/usr/bin/find") - 1]
+            content = self.live_content if container == self.container else self.committed_content
+            return Mock(stdout=f"revision.py\0{0}.0000000000\0{len(content)}\0".encode())
+        elif args[1] in ("exec", "start", "rm"):
             return Mock()
         else:
             self.fail(f"Unexpected Docker command: {args}")
@@ -219,7 +224,7 @@ class LegacyCommitBaselineTests(unittest.TestCase):
                 (created,) = [
                     call.args[0] for call in self.docker.call_args_list if call.args[0][1] == "create"
                 ]
-                self.assertEqual(self.docker.call_args.args[0], ["docker", "rm", "-v", created[3]])
+                self.assertEqual(self.docker.call_args.args[0], ["docker", "rm", "-f", "-v", created[3]])
 
     def test_selects_exact_record_regardless_of_insert_order(self):
         self.add_commit({**self.data, "directory": self.bench.directory + "-other"})

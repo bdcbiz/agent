@@ -4,25 +4,26 @@ import hashlib
 import json
 import os
 import re
-import stat
 import subprocess
 import tarfile
 import tempfile
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from math import floor
 from pathlib import Path, PurePosixPath
 from posixpath import normpath
 from threading import Event, Timer
 
+from agent.inplace_proof_cache import cache_isolated, read_image_proof, save_image_proof
 from agent.inplace_receipt import ReceiptRefused, sha256_stream
 
 MAX_BYTECODE_PROOF_BYTES = 8 * 1024 * 1024
 DEFAULT_APP_COPY_TIMEOUT_SECONDS = 1500
 MAX_APP_COPY_TIMEOUT_SECONDS = 1800
 # Bump when the archive, mount, or entry-identity proof changes.
-APP_TREE_PROOF_VERSION = 1
+APP_TREE_PROOF_VERSION = 2
 
 
 def docker_inspect(args):
@@ -57,6 +58,24 @@ def _reject_app_mounts(path, mounts):
         destination = PurePosixPath(row["Destination"])
         if destination == path or destination in path.parents or path in destination.parents:
             raise ReceiptRefused("A mount shadows the committed app tree")
+
+
+def _reject_metadata_tool_mounts(mounts):
+    tools = (
+        "/bin",
+        "/lib",
+        "/lib64",
+        "/usr/bin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/local/lib",
+        "/etc/ld.so.preload",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+    )
+    for destination in tools:
+        _reject_app_mounts(PurePosixPath(destination), mounts)
 
 
 def _app_symlink_target(member, entry, app_root):
@@ -113,6 +132,7 @@ class _AppTree:
         self.members = members
         self.entries = entries
         self.link_targets = _link_targets(members, root)
+        self.file_stats = None
 
     def plain_file(self, path):
         member = self.members.get(path)
@@ -148,9 +168,9 @@ class _AppTree:
         )
 
     def mtime(self, path):
-        member = self.members[path]
-        # Preserve whole seconds without rounding PAX nanoseconds through a float.
-        return int(Decimal(member.pax_headers.get("mtime", str(member.mtime))))
+        # A timestamp close to a second boundary can be rounded by the
+        # interpreter's float representation. The verifier considers ±1s.
+        return int(Decimal(self.file_stats[path][0]))
 
 
 def _stage_cache(files, source, cache, committed, running):
@@ -163,13 +183,17 @@ def _stage_cache(files, source, cache, committed, running):
         file.chmod(0o444)
 
 
+def _bytecode_source(cache):
+    return cache.parent.parent / (cache.name.rsplit(".", 2)[0] + ".py")
+
+
 def _bytecode_proof_inputs(committed, running, root, differences, staged):
     batch = []
     total = 0
     for index, cache in enumerate(differences):
         if cache.parent.name != "__pycache__" or not re.fullmatch(r".+\.[^.]+\.pyc", cache.name):
             return []
-        source = cache.parent.parent / (cache.name.rsplit(".", 2)[0] + ".py")
+        source = _bytecode_source(cache)
         if any(not tree.plain_file(path) for tree in (committed, running) for path in (source, cache)):
             return []
         stored_cache = committed.entries[cache]
@@ -322,12 +346,24 @@ def _app_content_evidence(image_id, root, committed, running, digest=None):
         for entry, identity in committed.entries.items()
     ):
         raise ReceiptRefused("Running app files differ from the committed image")
+    if any(
+        path not in proofs and running.file_stats[path] != metadata
+        for path, metadata in committed.file_stats.items()
+    ):
+        raise ReceiptRefused("Running app file metadata differs from the committed image")
+
     digest = digest or _app_tree_digest(committed)
     evidence = [
         {
             "path": str(path),
             "committed_sha256": committed.entries[path][4],
             "running_sha256": running.entries[path][4],
+            "source": {
+                "path": str(_bytecode_source(path)),
+                "sha256": committed.entries[_bytecode_source(path)][4],
+                "committed_stat": committed.file_stats[_bytecode_source(path)],
+                "running_stat": running.file_stats[_bytecode_source(path)],
+            },
             "proof": {"loader": "SourceFileLoader", "committed": proofs[path][0], "running": proofs[path][1]},
         }
         for path in proofs
@@ -340,45 +376,72 @@ def _app_tree_digest(tree):
     return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
 
 
-def _read_image_proof(directory, key):
-    if directory is None:
-        return None
-    try:
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            return None
-        cache = directory / "app-image-proof"
-        with os.fdopen(os.open(cache, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                return None
-            record = json.loads(stream.read(4096))
-        if record["key"] == key and re.fullmatch(r"[a-f0-9]{64}", record["digest"]):
-            return record["digest"]
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return None
+def _image_proof(tree):
+    metadata = {str(path): values for path, values in tree.file_stats.items()}
+    return {
+        "app_tree_sha256": _app_tree_digest(tree),
+        "app_tree_loader_sha256": hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest(),
+    }
 
 
-def _save_image_proof(directory, key, digest):
-    if directory is None:
-        return
-    staged = None
-    try:
-        info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            return
-        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
-            staged = Path(stream.name)
-            json.dump({"key": key, "digest": digest}, stream)
-        staged.replace(directory / "app-image-proof")
-    except OSError:
-        # Losing the cache only costs a fresh scan on a later update.
-        pass
-    finally:
-        if staged is not None:
-            with suppress(OSError):
-                staged.unlink(missing_ok=True)
+def _stat_app_files(container, path, timeout):
+    # Docker's tar exporter can discard subsecond mtime. CPython compares
+    # int(stat().st_mtime), which can round up near the next second.
+    result = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "--user",
+            "0:0",
+            "--env",
+            "LD_PRELOAD=",
+            "--env",
+            "LD_LIBRARY_PATH=",
+            "--env",
+            "LD_AUDIT=",
+            container,
+            "/usr/bin/find",
+            "-P",
+            str(path),
+            "-type",
+            "f",
+            "-printf",
+            r"%P\0%T@\0%s\0",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+        check=True,
+    ).stdout
+    fields = result.split(b"\0")
+    if fields.pop() or len(fields) % 3:
+        raise ReceiptRefused("Incomplete application file metadata")
+    stats = {}
+    root = PurePosixPath(path.name)
+    for index in range(0, len(fields), 3):
+        name, mtime, size = fields[index : index + 3]
+        file = root / os.fsdecode(name)
+        if file in stats or not re.fullmatch(rb"-?[0-9]+\.[0-9]+", mtime) or not size.isdigit():
+            raise ReceiptRefused("Invalid application file metadata")
+        stats[file] = [mtime.decode("ascii"), int(size)]
+    return stats
+
+
+def _bind_file_stats(tree, before, after):
+    if before != after:
+        raise ReceiptRefused("Application file metadata changed while taking the snapshot")
+    files = {path for path, member in tree.members.items() if member.isfile() or member.islnk()}
+    if before.keys() != files:
+        raise ReceiptRefused("Application file metadata does not cover the archived files")
+    for path in files:
+        member = tree.members[path]
+        mtime, size = before[path]
+        archived = tree.members[PurePosixPath(member.linkname)] if member.islnk() else member
+        archived_mtime = member.pax_headers.get("mtime", str(member.mtime))
+        if size != archived.size or floor(Decimal(mtime)) != floor(Decimal(archived_mtime)):
+            raise ReceiptRefused("Application file metadata does not match the archive")
+    tree.file_stats = before
+    return tree
 
 
 def _read_app_tree(archive, path):
@@ -400,6 +463,7 @@ def _read_app_tree(archive, path):
 
 @contextmanager
 def _app_tree(container, path, copy_timeout):
+    before = _stat_app_files(container, path, copy_timeout)
     with tempfile.TemporaryFile() as output:
         try:
             subprocess.run(
@@ -413,7 +477,8 @@ def _app_tree(container, path, copy_timeout):
             raise ReceiptRefused(f"Guarded app tree copy exceeded {copy_timeout} seconds") from error
         output.seek(0)
         with tarfile.open(fileobj=output, mode="r:") as archive:
-            yield _read_app_tree(archive, path)
+            tree = _read_app_tree(archive, path)
+            yield _bind_file_stats(tree, before, _stat_app_files(container, path, copy_timeout))
 
 
 @contextmanager
@@ -455,6 +520,7 @@ def verify_app_content(
     *,
     bytecode_evidence=None,
     copy_timeout=DEFAULT_APP_COPY_TIMEOUT_SECONDS,
+    loader_evidence=None,
     cache_directory=None,
     progress=None,
 ):
@@ -464,16 +530,18 @@ def verify_app_content(
         )
     path = PurePosixPath(bench_path) / "apps"
     _reject_app_mounts(path, mounts)
+    _reject_metadata_tool_mounts(mounts)
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
         raise ReceiptRefused("Expected an immutable image ID for the committed app tree")
 
-    key = [image_id, APP_TREE_PROOF_VERSION, str(path)]
     report = progress or (lambda message: None)
     try:
         tmpfs = docker_inspect(
             ["container", "inspect", "--format", "{{json .HostConfig.Tmpfs}}", container_id]
         )
-        _reject_app_mounts(path, [{"Destination": destination} for destination in tmpfs or {}])
+        tmpfs_mounts = [{"Destination": destination} for destination in tmpfs or {}]
+        _reject_app_mounts(path, tmpfs_mounts)
+        _reject_metadata_tool_mounts(tmpfs_mounts)
         subprocess.run(
             [
                 "docker",
@@ -490,29 +558,75 @@ def verify_app_content(
             timeout=30,
             check=True,
         )
-        cached_digest = _read_image_proof(cache_directory, key)
-        if cached_digest is not None:
-            report("Checking live application files against the saved image cache")
-            with _docker_app_stream(container_id, path, copy_timeout) as archive:
-                live_digest = _app_tree_digest(_read_app_tree(archive, path))
-            if live_digest == cached_digest:
-                report("Saved image proof cache hit")
-                return cached_digest
-
-        # A different live digest may still be valid bytecode drift. Retake
-        # the live snapshot after reading the image, as in the uncached proof.
-        report("Checking saved image files")
-        with _saved_app_tree(container_id, path, image_id, copy_timeout) as committed:
-            digest = _app_tree_digest(committed)
-            _save_image_proof(cache_directory, key, digest)
-            report("Checking live application files")
-            with _app_tree(container_id, path, copy_timeout) as running:
-                digest, evidence = _app_content_evidence(image_id, path, committed, running, digest)
-    except (OSError, subprocess.SubprocessError, tarfile.TarError) as error:
+        proof, evidence = _verify_trees(path, container_id, image_id, copy_timeout, cache_directory, report)
+    except (OSError, subprocess.SubprocessError, tarfile.TarError, InvalidOperation, KeyError) as error:
         raise ReceiptRefused("Could not compare running app files with the committed image") from error
     if bytecode_evidence is not None:
         bytecode_evidence.extend(evidence)
-    return digest
+    if loader_evidence is not None:
+        loader_evidence.update(proof)
+    return proof["app_tree_sha256"]
+
+
+def _verify_trees(path, container_id, image_id, copy_timeout, cache_directory, report):
+    key = [image_id, APP_TREE_PROOF_VERSION, str(path)]
+    cached_proof = None
+    if cache_isolated(cache_directory, container_id):
+        cached_proof = read_image_proof(cache_directory, key)
+    if cached_proof is not None:
+        report("Checking live application files against the saved image cache")
+        before = _stat_app_files(container_id, path, copy_timeout)
+        with _docker_app_stream(container_id, path, copy_timeout) as archive:
+            running = _read_app_tree(archive, path)
+        running = _bind_file_stats(running, before, _stat_app_files(container_id, path, copy_timeout))
+        live_proof = _image_proof(running)
+        if live_proof == cached_proof and cache_isolated(cache_directory, container_id):
+            report("Saved image proof cache hit")
+            return cached_proof, []
+
+    # Retake the live snapshot after reading the image for the uncached proof.
+    report("Checking saved image files")
+    with _saved_app_tree(container_id, path, image_id, copy_timeout) as committed:
+        proof = _image_proof(committed)
+        report("Checking live application files")
+        with _app_tree(container_id, path, copy_timeout) as running:
+            _, evidence = _app_content_evidence(image_id, path, committed, running, proof["app_tree_sha256"])
+    if cache_isolated(cache_directory, container_id):
+        save_image_proof(cache_directory, key, proof)
+    return proof, evidence
+
+
+def verify_rollback_app_content(
+    bench_path, restored_container, runtime, *, copy_timeout=DEFAULT_APP_COPY_TIMEOUT_SECONDS
+):
+    """Independently validate a restored container against a REVIEW36 receipt."""
+    query = [
+        "container",
+        "inspect",
+        "--format",
+        "[{{json .Id}},{{json .Image}},{{json .State.Running}},{{json .State.StartedAt}},{{json .Mounts}}]",
+        restored_container,
+    ]
+    observed = docker_inspect(query)
+    container_id, image_id, running, _, mounts = observed
+    if not running or image_id != runtime.get("image_id"):
+        raise ReceiptRefused("Restored container does not use the receipt image")
+    restored_proof = {}
+    # The baseline must be read again from the pinned image. A warm cache
+    # from the failed release is deliberately outside the recovery contract.
+    verify_app_content(
+        bench_path,
+        container_id,
+        mounts,
+        image_id,
+        loader_evidence=restored_proof,
+        copy_timeout=copy_timeout,
+    )
+    if docker_inspect(query) != observed or any(
+        runtime.get(key) != value for key, value in restored_proof.items()
+    ):
+        raise ReceiptRefused("Restored app proof does not match the receipt")
+    return restored_proof
 
 
 @contextmanager
@@ -532,9 +646,15 @@ def _saved_app_tree(container_id, path, image_id, copy_timeout):
                 "none",
                 "--pull",
                 "never",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
                 "--entrypoint",
-                "/bin/false",
+                "/bin/sleep",
                 image_id,
+                "infinity",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -544,14 +664,21 @@ def _saved_app_tree(container_id, path, image_id, copy_timeout):
         ).stdout.strip()
         if not re.fullmatch(r"[a-f0-9]{64}", created):
             raise ReceiptRefused("Could not identify the app image inspection container")
-        _reject_app_mounts(
-            path, docker_inspect(["container", "inspect", "--format", "{{json .Mounts}}", created])
+        mounts = docker_inspect(["container", "inspect", "--format", "{{json .Mounts}}", created])
+        _reject_app_mounts(path, mounts)
+        _reject_metadata_tool_mounts(mounts)
+        subprocess.run(
+            ["docker", "start", created],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=True,
         )
         with _app_tree(created, path, copy_timeout) as committed:
             yield committed
     finally:
         subprocess.run(
-            ["docker", "rm", "-v", reference],
+            ["docker", "rm", "-f", "-v", reference],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=60,

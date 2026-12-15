@@ -1,6 +1,7 @@
 """Read-only migration decision, executed with the guarded bench's Python."""
 
 import json
+import os
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path, PurePosixPath
@@ -48,7 +49,11 @@ def _sync_changes(frappe, sync, diff, apps_root, modern):
     importable = {folder for _, folder in sync.IMPORTABLE_DOCTYPES}
     app_rooted = {folder for _, folder in getattr(sync, "APP_ROOTED_DOCTYPES", ())}
     if modern:
-        importable.update(frappe.scrub(name) for name in frappe.get_hooks("importable_doctypes"))
+        importable.update(
+            frappe.scrub(name)
+            for app in frappe.get_installed_apps()
+            for name in frappe.get_hooks("importable_doctypes", app_name=app)
+        )
     for app, files in diff.items():
         # Frappe itself includes framework schema, patch and sync implementation.
         if app == "frappe":
@@ -78,6 +83,37 @@ def _sync_enabled(filename, relative, modules):
     return bool(json.loads(filename.read_text(encoding="utf-8")).get("sync_on_migrate"))
 
 
+def _has_migration_hook(frappe):
+    # A hook can load code or data through imports, DB configuration, or
+    # dynamic paths. A Git diff alone cannot establish its dependencies.
+    return any(
+        frappe.get_hooks(name, app_name=app)
+        for app in frappe.get_installed_apps()
+        for name in ("before_migrate", "after_migrate")
+    )
+
+
+def _walk_failed(error):
+    raise error
+
+
+def _has_app_aliases(frappe, apps_root):
+    # Frappe may follow aliases in sync inputs (including fixtures) from
+    # another package. Skip only when all installed package trees are plain.
+    for app in frappe.get_installed_apps():
+        package = Path(frappe.get_app_path(app))
+        if package.resolve(strict=True) != package or apps_root / app not in package.parents:
+            return True
+        for root, dirs, files in os.walk(package, onerror=_walk_failed, followlinks=False):
+            if any((Path(root) / name).is_symlink() for name in dirs):
+                return True
+            for name in files:
+                path = Path(root) / name
+                if path.is_symlink() or path.stat().st_nlink != 1:
+                    return True
+    return False
+
+
 def _pending_patches(frappe, handler):
     expected = {
         patch for phase in handler.PatchType for patch in handler.get_all_patches(patch_type=phase) if patch
@@ -95,7 +131,7 @@ def check(sites, diff):
     if major not in {15, 16}:
         return "unavailable"
 
-    apps_root = Path.cwd().parent / "apps"
+    apps_root = (Path.cwd().parent / "apps").resolve(strict=True)
     for site in sites:
         try:
             frappe.init(site=site)
@@ -105,8 +141,11 @@ def check(sites, diff):
                 frappe.db.sql("SET TRANSACTION READ ONLY")
             else:
                 frappe.db.sql("START TRANSACTION READ ONLY")
-            if _sync_changes(frappe, sync, diff, apps_root, major == 16):
-                return "sync_input_changed"
+            if diff:
+                if _sync_changes(frappe, sync, diff, apps_root, major == 16):
+                    return "sync_input_changed"
+                if _has_migration_hook(frappe) or _has_app_aliases(frappe, apps_root):
+                    return "unproven_migration_dependencies"
             if _pending_patches(frappe, patch_handler):
                 return "pending_patches"
         finally:

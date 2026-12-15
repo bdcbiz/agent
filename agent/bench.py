@@ -1157,6 +1157,7 @@ class Bench(Base):
                 mount_rows,
                 local_id,
                 bytecode_evidence=runtime["accepted_bytecode_differences"],
+                loader_evidence=runtime,
                 cache_directory=cache_directory,
                 progress=progress,
                 copy_timeout=self.server.config.get(
@@ -1594,19 +1595,25 @@ print(json.dumps(states))
         ledger.seal(receipt, baseline)
         if self._guarded_backup_targets(sites) != backup_targets:
             raise ReceiptRefused("The guarded backup database target changed during the snapshot")
-        self._apply_guarded_changes(request, apps, container_id, backup_targets, pending_without_checkout)
+        self._apply_guarded_changes(request, apps, runtime, backup_targets, pending_without_checkout)
         self.commit_container_changes(request["image"], container_id, started_at)
         self.restart(web_only=False)
 
-    def _apply_guarded_changes(self, request, apps, container_id, backup_targets, pending_without_checkout):
-        diff_dict = self.pull_app_changes(apps)["diff"] if apps else {}
+    def _apply_guarded_changes(self, request, apps, runtime, backup_targets, pending_without_checkout):
+        container_id = runtime["container_id"]
+        pulled = self.pull_app_changes(apps) if apps else {"diff": {}, "revisions": {}}
+        diff_dict = pulled["diff"]
         should_run = get_should_run_update_phase(diff_dict)
         node = should_run["setup_requirements_node"]
         python = should_run["setup_requirements_python"]
         if node or python:
             self.setup_requirements(node, python)
         if pending_without_checkout or self._guarded_migration_required(
-            container_id, request["sites"], diff_dict
+            container_id,
+            request["sites"],
+            diff_dict,
+            image_id=runtime["image_id"],
+            revisions=pulled["revisions"],
         ):
             if not all(self._guarded_maintenance(request["sites"], container_id, backup_targets).values()):
                 raise ReceiptRefused("Guarded migration requires effective maintenance for every site")
@@ -1614,7 +1621,18 @@ print(json.dumps(states))
         if should_run["rebuild_frontend"]:
             self.rebuild(apps=[app["app"] for app in apps], is_inplace=True)
 
-    def _guarded_migration_required(self, container_id, sites, diff):
+    def _guarded_migration_required(self, container_id, sites, diff, *, image_id=None, revisions=None):
+        if diff or revisions:
+            policy = self.server.config.get("guarded_migration_skip", {})
+            candidate = {"image_id": image_id, "sites": sorted(sites), "revisions": revisions}
+            if (
+                not image_id
+                or not revisions
+                or set(diff) != set(revisions)
+                or not isinstance(policy, dict)
+                or policy.get(self.name) != candidate
+            ):
+                return True
         probe = Path(__file__).with_name("inplace_migration.py").read_text(encoding="utf-8")
         try:
             result = subprocess.run(
@@ -1647,12 +1665,15 @@ print(json.dumps(states))
         res = get_execution_result()
 
         diff: dict[str, list[str]] = {}
+        revisions: dict[str, dict[str, str]] = {}
         outputs: list[str] = []
         for app in apps:
-            if not (files := self._pull_app_change(app)):
-                continue
+            previous, files = self._pull_app_change(app)
+            if previous == app["hash"]:
+                raise ReceiptRefused("Guarded app revision changed after preflight")
 
             app_name = app["app"]
+            revisions[app_name] = {"from": previous, "to": app["hash"]}
             diff[app_name] = files
 
             output = "\n".join(
@@ -1665,9 +1686,10 @@ print(json.dumps(states))
 
         res = end_execution(res, "\n\n".join(outputs))
         res["diff"] = diff
+        res["revisions"] = revisions
         return res
 
-    def _pull_app_change(self, app: BenchUpdateApp) -> list[str]:
+    def _pull_app_change(self, app: BenchUpdateApp) -> tuple[str, list[str]]:
         remote = "inplace"
         app_path = os.path.join("apps", app["app"])
         exec = partial(self.docker_execute, subdir=app_path)
@@ -1675,7 +1697,7 @@ print(json.dumps(states))
         new_hash: str = app["hash"]
         old_hash: str = exec("git rev-parse HEAD")["output"]
         if old_hash == new_hash:
-            return []
+            return old_hash, []
 
         if exec("git status --porcelain --untracked-files=normal")["output"]:
             raise ReceiptRefused("Guarded update would overwrite local app changes")
@@ -1688,7 +1710,7 @@ print(json.dumps(states))
         finally:
             exec(f"git remote remove {remote}")
 
-        return diff.rstrip("\0").split("\0") if diff else []
+        return old_hash, diff.rstrip("\0").split("\0") if diff else []
 
     def set_git_remote(
         self,

@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from enum import Enum
@@ -9,9 +10,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
 from agent.bench import Bench, get_should_run_update_phase
-from agent.inplace_migration import _pending_patches, _sync_changes, is_sync_path
+from agent.inplace_migration import _pending_patches, _sync_changes, check, is_sync_path
 
 APP = "almadrasa_portal"
+IMAGE = "sha256:" + "1" * 64
+REVISIONS = {APP: {"from": "2" * 40, "to": "3" * 40}}
 APPS_ROOT = Path("/bench/apps")
 POLICY_AND_UI = [
     "almadrasa_portal/api/academic_writes.py",
@@ -36,7 +39,7 @@ class MigrationInputTests(unittest.TestCase):
             IMPORTABLE_DOCTYPES=[("core", "doctype"), ("core", "report"), ("desk", "workspace")]
         )
 
-    def test_job_8127_policy_json_does_not_request_migration(self):
+    def test_job_8127_policy_files_alone_are_not_frappe_sync_inputs(self):
         diff = {APP: POLICY_AND_UI}
         self.assertFalse(_sync_changes(self.frappe, self.sync, diff, APPS_ROOT, False))
         self.assertTrue(get_should_run_update_phase(diff)["rebuild_frontend"])
@@ -99,6 +102,80 @@ class MigrationInputTests(unittest.TestCase):
         self.assertFalse(_pending_patches(self.frappe, handler))
 
 
+class BenchMigrationProbeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.package = self.root / "apps" / APP / APP
+        self.package.mkdir(parents=True)
+        self.frappe = Mock(
+            __version__="15.98.6",
+            get_app_path=Mock(return_value=str(self.package)),
+            get_installed_apps=Mock(return_value=[APP]),
+            get_module_list=Mock(return_value=["Almadrasa Portal"]),
+            get_hooks=Mock(return_value=[]),
+            scrub=lambda name: name.lower().replace(" ", "_"),
+        )
+        self.frappe.db.db_type = "mariadb"
+        self.frappe.get_all.return_value = ["portal.pre", "portal.post"]
+        self.handler = Mock()
+        self.handler.PatchType = Enum(
+            "Phase", {"pre_model_sync": "portal.pre", "post_model_sync": "portal.post"}
+        )
+        self.handler.get_all_patches.side_effect = lambda patch_type: [patch_type.value]
+        self.sync = SimpleNamespace(IMPORTABLE_DOCTYPES=[("core", "doctype"), ("core", "report")])
+        modules = patch.dict(
+            sys.modules,
+            {
+                "frappe": self.frappe,
+                "frappe.model": SimpleNamespace(sync=self.sync),
+                "frappe.modules": SimpleNamespace(patch_handler=self.handler),
+            },
+        )
+        cwd = patch("agent.inplace_migration.Path.cwd", return_value=self.root / "sites")
+        modules.start()
+        cwd.start()
+        self.addCleanup(modules.stop)
+        self.addCleanup(cwd.stop)
+
+    def test_allowed_source_only_skip_checks_every_site_read_only(self):
+        self.assertEqual(check(["one.test", "two.test"], {APP: ["frontend/src/main.tsx"]}), "clean")
+        self.assertEqual(self.frappe.db.sql.call_count, 2)
+        self.frappe.db.sql.assert_called_with("START TRANSACTION READ ONLY")
+        self.frappe.get_all.assert_called_with("Patch Log", filters={"skipped": 0}, pluck="patch")
+        self.assertEqual(self.frappe.destroy.call_count, 2)
+
+    def test_existing_migration_hook_blocks_dependency_and_implementation_changes(self):
+        self.frappe.get_hooks.side_effect = lambda name, **_kwargs: (
+            ["almadrasa_portal.sync_policy.apply"] if (name == "after_migrate") else []
+        )
+        for path in ("almadrasa_portal/sync_policy.py", "almadrasa_portal/api/capability_policy.json"):
+            with self.subTest(path=path):
+                self.assertEqual(check(["one.test"], {APP: [path]}), "unproven_migration_dependencies")
+
+    def test_fixture_link_blocks_skip_when_only_the_target_json_differs(self):
+        data = self.package / "api" / "capability_policy.json"
+        data.parent.mkdir()
+        data.write_text("{}")
+        fixture = self.package / "fixtures" / "roles.json"
+        fixture.parent.mkdir()
+        fixture.symlink_to(data)
+        self.assertEqual(
+            check(["one.test"], {APP: ["almadrasa_portal/api/capability_policy.json"]}),
+            "unproven_migration_dependencies",
+        )
+
+    def test_doctype_or_fixture_requires_migrate_with_a_clear_patch_log(self):
+        for path in (DOCTYPE_CHANGE, "almadrasa_portal/fixtures/role.json"):
+            with self.subTest(path=path):
+                self.assertEqual(check(["one.test"], {APP: [path]}), "sync_input_changed")
+
+    def test_pending_patch_on_later_site_blocks_an_otherwise_allowed_skip(self):
+        self.frappe.get_all.side_effect = [["portal.pre", "portal.post"], ["portal.pre"]]
+        self.assertEqual(check(["one.test", "two.test"], {APP: ["frontend/src/main.tsx"]}), "pending_patches")
+
+
 class GuardedPhaseTests(unittest.TestCase):
     def test_ambiguous_probe_output_and_timeouts_fall_back_to_migrate(self):
         bench = Mock(spec=Bench)
@@ -112,10 +189,44 @@ class GuardedPhaseTests(unittest.TestCase):
             run.side_effect = subprocess.TimeoutExpired("docker", 60)
             self.assertTrue(Bench._guarded_migration_required(bench, "container", ["site"], {}))
 
+    def test_audit_is_bound_to_the_previous_image_sites_and_exact_transition(self):
+        bench = Mock(spec=Bench)
+        bench.name = "portal-bench"
+        bench.server = Mock(config={})
+        sites = ["one.test", "two.test"]
+        diff = {APP: POLICY_AND_UI}
+        with patch("agent.bench.subprocess.run") as run:
+            run.return_value.stdout = json.dumps("clean")
+            self.assertTrue(
+                Bench._guarded_migration_required(
+                    bench, "container", sites, diff, image_id=IMAGE, revisions=REVISIONS
+                )
+            )
+            run.assert_not_called()
+            scope = {"image_id": IMAGE, "sites": sites, "revisions": REVISIONS}
+            bench.server.config["guarded_migration_skip"] = {bench.name: scope}
+            self.assertFalse(
+                Bench._guarded_migration_required(
+                    bench, "container", sites, diff, image_id=IMAGE, revisions=REVISIONS
+                )
+            )
+            for candidate in (
+                {**scope, "image_id": "sha256:" + "4" * 64},
+                {**scope, "sites": ["other.test"]},
+                {**scope, "revisions": {APP: {"from": "4" * 40, "to": REVISIONS[APP]["to"]}}},
+            ):
+                bench.server.config["guarded_migration_skip"][bench.name] = candidate
+                self.assertTrue(
+                    Bench._guarded_migration_required(
+                        bench, "container", sites, diff, image_id=IMAGE, revisions=REVISIONS
+                    )
+                )
+            run.assert_called_once()
+
     def test_guarded_phase_order_including_no_checkout_with_pending_patches(self):
         sites = ["one.test", "two.test"]
         request = {"sites": sites, "image": "next", "update_id": "id"}
-        receipt = {"runtime": {"container_id": "container", "started_at": "start"}}
+        receipt = {"runtime": {"container_id": "container", "started_at": "start", "image_id": IMAGE}}
         cases = [
             (["almadrasa_portal/api/teachers.py", "almadrasa_portal/www/portal.py"], False, False),
             (["frontend/src/main.tsx"], False, True),
@@ -130,7 +241,7 @@ class GuardedPhaseTests(unittest.TestCase):
                 bench._apply_guarded_changes.side_effect = partial(Bench._apply_guarded_changes, bench)
                 bench._guarded_migration_required.return_value = migrate
                 bench._guarded_maintenance.return_value = dict.fromkeys(sites, True)
-                bench.pull_app_changes.return_value = {"diff": {APP: files}}
+                bench.pull_app_changes.return_value = {"diff": {APP: files}, "revisions": REVISIONS}
                 ledger = Mock()
                 bench.attach_mock(ledger, "ledger")
                 apps = [{"app": APP}] if files else []

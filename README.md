@@ -18,6 +18,14 @@ cp repo/Procfile .
 honcho start
 ```
 
+## Guarded app image verification
+
+Set `guarded_app_copy_timeout_seconds` in the Agent's `config.json` to limit
+each of the two `docker cp` operations used to prove the app tree. The default
+is 1500 seconds per copy. The setting accepts integers from 1 to 1800 seconds.
+A timed-out copy or invalid setting refuses the guarded update. The RQ job
+timeout still applies to the entire job.
+
 ## CLI
 
 Agent has a CLI

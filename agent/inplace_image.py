@@ -16,6 +16,8 @@ from posixpath import normpath
 from agent.inplace_receipt import ReceiptRefused, sha256_stream
 
 MAX_BYTECODE_PROOF_BYTES = 8 * 1024 * 1024
+DEFAULT_APP_COPY_TIMEOUT_SECONDS = 1500
+MAX_APP_COPY_TIMEOUT_SECONDS = 1800
 
 
 def docker_inspect(args):
@@ -330,17 +332,20 @@ def _app_content_evidence(image_id, root, committed, running):
 
 
 @contextmanager
-def _app_tree(container, path):
+def _app_tree(container, path, copy_timeout):
     entries = {}
     members = {}
     with tempfile.TemporaryFile() as output:
-        subprocess.run(
-            ["docker", "cp", f"{container}:{path}", "-"],
-            stdout=output,
-            stderr=subprocess.DEVNULL,
-            timeout=300,
-            check=True,
-        )
+        try:
+            subprocess.run(
+                ["docker", "cp", f"{container}:{path}", "-"],
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                timeout=copy_timeout,
+                check=True,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ReceiptRefused(f"Guarded app tree copy exceeded {copy_timeout} seconds") from error
         output.seek(0)
         with tarfile.open(fileobj=output, mode="r:") as archive:
             root = PurePosixPath(path.name)
@@ -357,7 +362,19 @@ def _app_tree(container, path):
             yield _AppTree(archive, members, entries, path)
 
 
-def verify_app_content(bench_path, container_id, mounts, image_id, *, bytecode_evidence=None):
+def verify_app_content(
+    bench_path,
+    container_id,
+    mounts,
+    image_id,
+    *,
+    bytecode_evidence=None,
+    copy_timeout=DEFAULT_APP_COPY_TIMEOUT_SECONDS,
+):
+    if type(copy_timeout) is not int or not 1 <= copy_timeout <= MAX_APP_COPY_TIMEOUT_SECONDS:
+        raise ReceiptRefused(
+            f"guarded_app_copy_timeout_seconds must be an integer from 1 to {MAX_APP_COPY_TIMEOUT_SECONDS}"
+        )
     path = PurePosixPath(bench_path) / "apps"
     _reject_app_mounts(path, mounts)
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
@@ -414,7 +431,9 @@ def verify_app_content(bench_path, container_id, mounts, image_id, *, bytecode_e
             _reject_app_mounts(
                 path, docker_inspect(["container", "inspect", "--format", "{{json .Mounts}}", created])
             )
-            with _app_tree(created, path) as committed, _app_tree(container_id, path) as running:
+            with _app_tree(created, path, copy_timeout) as committed, _app_tree(
+                container_id, path, copy_timeout
+            ) as running:
                 digest, evidence = _app_content_evidence(image_id, path, committed, running)
         finally:
             subprocess.run(

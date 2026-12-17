@@ -55,7 +55,8 @@ class TestRuntimeGitCredentials(unittest.TestCase):
                 mocks.enter_context(
                     patch.dict(os.environ, {build_credentials.MANAGED_SOCKET_FD: str(descriptor)})
                 )
-                with self.assertRaises(TimeoutError):
+                # On Python 3.8 accept() raises socket.timeout, distinct from the loop deadline.
+                with self.assertRaises((socket.timeout, TimeoutError)):
                     build_credentials.wait_for_credentials(17, [], timeout=0.02)
             self.assertTrue(path.is_socket())
             with self.assertRaises(OSError):

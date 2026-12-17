@@ -43,6 +43,7 @@ from agent.inplace_receipt import (
 from agent.inplace_recovery import baseline_path
 from agent.inplace_recovery import start as start_recovery_baseline
 from agent.inplace_recovery import validate as validate_recovery_baseline
+from agent.inplace_sources import fetch_source, preflight_sources
 from agent.job import JobModel, StepModel, job, step
 from agent.site import Site
 from agent.utils import download_file, end_execution, get_execution_result, get_size
@@ -1157,6 +1158,7 @@ class Bench(Base):
                 mount_rows,
                 local_id,
                 bytecode_evidence=runtime["accepted_bytecode_differences"],
+                manifest_dir=self.server.config.get("guarded_app_manifest_dir"),
                 copy_timeout=self.server.config.get(
                     "guarded_app_copy_timeout_seconds", DEFAULT_APP_COPY_TIMEOUT_SECONDS
                 ),
@@ -1426,6 +1428,8 @@ print(json.dumps(states))
         return states
 
     def _guarded_preflight(self, request, apps):
+        if len({app["app"] for app in apps}) != len(apps):
+            raise ReceiptRefused("Duplicate guarded application")
         runtime = self._guarded_runtime(request)
         self._guarded_container_id = runtime["container_id"]
         changed = []
@@ -1444,6 +1448,7 @@ print(json.dumps(states))
             ]:
                 raise ReceiptRefused("Guarded update would overwrite local app changes")
             changed.append(app)
+        preflight_sources(self, changed)
         if changed:
             backup_targets = self._guarded_backup_targets(self.sites.values())
             self._guarded_maintenance(request["sites"], runtime["container_id"], backup_targets)
@@ -1484,6 +1489,7 @@ print(json.dumps(states))
                 raise
             raise AgentException({"guarded_outcome": "refused", "output": str(error)}) from error
         finally:
+            self.__dict__.pop("_guarded_git_sources", None)
             self.__dict__.pop("_guarded_container_id", None)
 
     def guarded_site_state(self, names, verify_database=False):
@@ -1577,7 +1583,9 @@ print(json.dumps(states))
         if self._guarded_backup_targets(sites) != backup_targets:
             raise ReceiptRefused("The guarded backup database target changed during the snapshot")
         diff_dict = self.pull_app_changes(apps)["diff"]
-        should_run = get_should_run_update_phase(diff_dict)
+        should_run = get_should_run_update_phase(
+            diff_dict, optimize_frontend=self.server.config.get("guarded_optimize_frontend") is True
+        )
         node = should_run["setup_requirements_node"]
         python = should_run["setup_requirements_python"]
         if node or python:
@@ -1629,14 +1637,16 @@ print(json.dumps(states))
         if exec("git status --porcelain --untracked-files=normal")["output"]:
             raise ReceiptRefused("Guarded update would overwrite local app changes")
 
-        self.set_git_remote(app["app"], app["url"], remote)
-        try:
-            exec(f"git fetch --depth 1 {remote} {new_hash}")
-            diff = exec(f"git diff --name-only {old_hash} {new_hash}")["output"]
-            exec(f"git checkout --no-overwrite-ignore {new_hash}")
-        finally:
-            exec(f"git remote remove {remote}")
+        if not fetch_source(self, app):
+            self.set_git_remote(app["app"], app["url"], remote)
+            try:
+                exec(f"git fetch --depth 1 {remote} {new_hash}")
+            finally:
+                exec(f"git remote remove {remote}")
 
+        # Keep both sides of renames visible to the phase planner.
+        diff = exec(f"git diff --no-renames --name-only {old_hash} {new_hash}")["output"]
+        exec(f"git checkout --no-overwrite-ignore {new_hash}")
         return diff.splitlines()
 
     def set_git_remote(
@@ -1778,6 +1788,8 @@ print(json.dumps(states))
 
 def get_should_run_update_phase(
     diff_dict: dict[str, list[str]],
+    *,
+    optimize_frontend: bool = False,
 ) -> ShouldRunUpdatePhase:
     diff = []
     for dl in diff_dict.values():
@@ -1787,6 +1799,7 @@ def get_should_run_update_phase(
     setup_python = False
     rebuild = False
     migrate = False
+    optimize_frontend = optimize_frontend is True
 
     for file in diff:
         if all([setup_node, setup_python, rebuild, migrate]):
@@ -1798,10 +1811,10 @@ def get_should_run_update_phase(
         if not setup_python:
             setup_python = should_setup_requirements_py(file)
 
-        if not rebuild:
+        if not rebuild and not (optimize_frontend and _frontend_document_or_snapshot(file)):
             rebuild = should_rebuild_frontend(file)
 
-        if not migrate:
+        if not migrate and not (optimize_frontend and file in _FRONTEND_BUILD_METADATA):
             migrate = should_migrate_sites(file)
 
     return dict(
@@ -1809,6 +1822,32 @@ def get_should_run_update_phase(
         setup_requirements_python=setup_python,
         rebuild_frontend=rebuild,
         migrate_sites=migrate,
+    )
+
+
+# Exact repo-relative paths only. A package.json diff still requires Node setup
+# because a path alone cannot distinguish a script edit from a dependency change.
+_FRONTEND_BUILD_METADATA = frozenset(
+    {
+        "frontend/package.json",
+        "frontend/package-lock.json",
+        "frontend/tsconfig.json",
+        "frontend/tsconfig.app.json",
+        "frontend/tsconfig.node.json",
+    }
+)
+
+
+def _frontend_document_or_snapshot(file: str) -> bool:
+    if file in {"frontend/README.md", "frontend/CONTRIBUTING.md", "frontend/CHANGELOG.md"}:
+        return True
+    # Source tests can participate in the TypeScript build. Only their saved
+    # test output is exempt, and never beneath another asset or patch path.
+    return not any(part in file for part in ("public", "www", "dashboard", "patches")) and bool(
+        re.fullmatch(
+            r"frontend/src/(?:[A-Za-z0-9_-]+/)*__snapshots__/[A-Za-z0-9_.-]+\.(?:test|spec)\.[jt]sx?\.snap",
+            file,
+        )
     )
 
 

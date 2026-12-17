@@ -28,10 +28,15 @@ def cache_proof(code, source_size, mtime, cache):
 
 def prove(item, snapshot):
     path, cache_name, mtimes = item
-    source_path = snapshot / Path(path).name
-    if not source_path.stem.isidentifier() or source_path.stem == "__init__":
+    module = Path(path).stem
+    if module == "__init__":
+        source_path = snapshot / "package" / "__init__.py"
+        module = "package"
+    else:
+        source_path = snapshot / Path(path).name
+    if not module.isidentifier():
         return None
-    spec = importlib.machinery.PathFinder.find_spec(source_path.stem, [str(snapshot)])
+    spec = importlib.machinery.PathFinder.find_spec(module, [str(snapshot)])
     if (
         spec is None
         or type(spec.loader) is not importlib.machinery.SourceFileLoader
@@ -45,6 +50,11 @@ def prove(item, snapshot):
         code = compile(source, path, "exec", dont_inherit=True, optimize=0)
     except (SyntaxError, ValueError, OverflowError):
         return None
+    if mtimes[0] is None:
+        # New cache bytes have no trusted counterpart. Even a stale header
+        # must never excuse an unexpected payload or trailing data.
+        expected = bootstrap._code_to_timestamp_pyc(code, mtimes[1], len(source))
+        return ["absent", "recompiled"] if (snapshot / "running").read_bytes() == expected else None
     return [
         cache_proof(code, len(source), mtime, (snapshot / side).read_bytes())
         for mtime, side in zip(mtimes, ("committed", "running"))

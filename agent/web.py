@@ -64,6 +64,9 @@ if TYPE_CHECKING:
 application = Flask(__name__)
 
 SENSITIVE_CONFIG_KEYS = {
+    "guarded_app_manifest_dir",
+    "guarded_inplace_sources",
+    "guarded_optimize_frontend",
     "access_token",
     "redis_port",
     "redis_password",

@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import tarfile
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
@@ -13,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
 from posixpath import normpath
 
+from agent.inplace_manifest import load_manifest, private_cache_dir, save_manifest
 from agent.inplace_receipt import ReceiptRefused, sha256_stream
 
 MAX_BYTECODE_PROOF_BYTES = 8 * 1024 * 1024
@@ -129,17 +132,18 @@ class _AppTree:
             return stream.read()
 
     def standard_source_candidate(self, path):
-        # A package or another supported module type can shadow a .py file.
-        return not any(
-            entry.suffix == ".pth"
-            or (
-                entry.parent == path.parent
-                and (
-                    entry.name == path.stem
-                    or (entry.name.startswith(path.stem + ".") and entry.suffix in {".so", ".pyd", ".pyc"})
-                )
-            )
-            for entry in self.members
+        # Build this index once per running tree, even for large batches.
+        if not hasattr(self, "_source_blockers"):
+            self._source_blockers = {
+                (entry.parent, entry.name.partition(".")[0])
+                for entry in self.members
+                if entry.suffix in {".so", ".pyd", ".pyc"}
+            }
+            self._has_path_file = any(entry.suffix == ".pth" for entry in self.members)
+        return (
+            not self._has_path_file
+            and path.with_suffix("") not in self.members
+            and (path.parent, path.stem) not in self._source_blockers
         )
 
     def mtime(self, path):
@@ -151,36 +155,65 @@ class _AppTree:
 def _stage_cache(files, source, cache, committed, running):
     files.mkdir()
     files.chmod(0o755)
-    (files / source.name).write_bytes(running.read(source))
+    directory = files
+    if source.name == "__init__.py":
+        directory = files / "package"
+        directory.mkdir()
+        directory.chmod(0o755)
+    staged_source = directory / source.name
+    staged_source.write_bytes(running.read(source))
+    staged_source.chmod(0o444)
     for side, tree in (("committed", committed), ("running", running)):
-        (files / side).write_bytes(tree.read(cache))
-    for file in files.iterdir():
-        file.chmod(0o444)
+        if cache in tree.entries:
+            (files / side).write_bytes(tree.read(cache))
+            (files / side).chmod(0o444)
+
+
+def _safe_new_entry(identity, owner, kind, mode):
+    return identity[:2] == (kind.hex(), mode) and identity[2:4] == owner[2:4] and not identity[5]
+
+
+def _cache_source(cache, committed, running):
+    if (
+        cache.parent.name != "__pycache__"
+        or "__pycache__" in cache.parent.parent.parts
+        or not re.fullmatch(r".+\.cpython-[0-9]+\.pyc", cache.name)
+        or not running.plain_file(cache)
+    ):
+        return None
+    source = cache.parent.parent / (cache.name.rsplit(".", 2)[0] + ".py")
+    if (
+        not source.stem.isidentifier()
+        or not committed.plain_file(source)
+        or not running.plain_file(source)
+        or committed.entries[source] != running.entries[source]
+        or not running.standard_source_candidate(source)
+    ):
+        return None
+    stored = committed.entries.get(cache)
+    live = running.entries[cache]
+    if stored is None:
+        if not _safe_new_entry(live, committed.entries[source], tarfile.REGTYPE, 0o644):
+            return None
+    elif not committed.plain_file(cache) or stored[:4] != live[:4] or stored[5] != live[5]:
+        return None
+    return source
 
 
 def _bytecode_proof_inputs(committed, running, root, differences, staged):
     batch = []
     total = 0
     for index, cache in enumerate(differences):
-        if cache.parent.name != "__pycache__" or not re.fullmatch(r".+\.[^.]+\.pyc", cache.name):
+        source = _cache_source(cache, committed, running)
+        if source is None:
             return []
-        source = cache.parent.parent / (cache.name.rsplit(".", 2)[0] + ".py")
-        if any(not tree.plain_file(path) for tree in (committed, running) for path in (source, cache)):
-            return []
-        stored_cache = committed.entries[cache]
-        live_cache = running.entries[cache]
-        if (
-            committed.entries[source] != running.entries[source]
-            or stored_cache[:4] != live_cache[:4]
-            or stored_cache[5] != live_cache[5]
-            or not running.standard_source_candidate(source)
-        ):
-            return []
-        total += running.members[source].size + committed.members[cache].size + running.members[cache].size
+        total += running.members[source].size + running.members[cache].size
+        if cache in committed.entries:
+            total += committed.members[cache].size
         if total > MAX_BYTECODE_PROOF_BYTES:
             return []
         try:
-            mtimes = [tree.mtime(source) for tree in (committed, running)]
+            mtimes = [committed.mtime(source) if cache in committed.entries else None, running.mtime(source)]
         except (InvalidOperation, ValueError, OverflowError):
             return []
         _stage_cache(staged / str(index), source, cache, committed, running)
@@ -274,14 +307,34 @@ def _run_bytecode_proof(image_id, root, staged, batch):
     return json.loads(result.stdout)
 
 
-def _proven_bytecode_differences(image_id, root, committed, running):
-    if committed.entries.keys() != running.entries.keys():
-        return {}
-    differences = sorted(
-        entry for entry, identity in committed.entries.items() if running.entries[entry] != identity
+def _valid_cache_proof(cache, pair, committed):
+    if cache not in committed.entries:
+        return pair == ["absent", "recompiled"]
+    methods = ("recompiled", "stale-timestamp-header")
+    return (
+        isinstance(pair, list)
+        and len(pair) == 2
+        and all(reason in methods for reason in pair)
+        and (not cache.name.startswith("__init__.") or pair[1] == "recompiled")
     )
-    if not differences:
+
+
+def _proven_bytecode_differences(image_id, root, committed, running, differences):
+    directories = {path for path in differences if path.name == "__pycache__"}
+    caches = sorted(differences - directories)
+    added_parents = {cache.parent for cache in caches if cache not in committed.entries}
+    if not caches or not directories <= added_parents:
         return {}
+    for path in directories:
+        if (
+            path in committed.entries
+            or path.parent not in committed.entries
+            or running.members[path].size != 0
+            or not _safe_new_entry(
+                running.entries[path], committed.entries[path.parent], tarfile.DIRTYPE, 0o755
+            )
+        ):
+            return {}
     with tempfile.TemporaryDirectory(prefix="guarded-bytecode-") as directory:
         private_parent = Path(directory).resolve()
         private_parent.chmod(0o700)
@@ -290,44 +343,49 @@ def _proven_bytecode_differences(image_id, root, committed, running):
         staged = private_parent / "snapshot"
         staged.mkdir()
         staged.chmod(0o755)
-        batch = _bytecode_proof_inputs(committed, running, root, differences, staged)
+        batch = _bytecode_proof_inputs(committed, running, root, caches, staged)
         if not batch:
             return {}
         try:
             results = _run_bytecode_proof(image_id, root, staged, batch)
         except ValueError:
             return {}
-    methods = {"recompiled", "stale-timestamp-header"}
     if (
         not isinstance(results, list)
-        or len(results) != len(differences)
-        or any(
-            not isinstance(pair, list) or len(pair) != 2 or any(reason not in methods for reason in pair)
-            for pair in results
-        )
+        or len(results) != len(caches)
+        or not all(_valid_cache_proof(cache, pair, committed) for cache, pair in zip(caches, results))
     ):
         return {}
-    return dict(zip(differences, results))
+    proofs = dict(zip(caches, results))
+    for path in sorted(directories):
+        proofs[path] = ["absent", "verified-cache-directory"]
+    return proofs
 
 
 def _app_content_evidence(image_id, root, committed, running):
-    proofs = _proven_bytecode_differences(image_id, root, committed, running)
-    if committed.entries.keys() != running.entries.keys() or any(
-        running.entries[entry] != identity and entry not in proofs
-        for entry, identity in committed.entries.items()
-    ):
+    if not committed.entries.keys() <= running.entries.keys():
         raise ReceiptRefused("Running app files differ from the committed image")
+    differences = {path for path, item in running.entries.items() if committed.entries.get(path) != item}
+    proofs = {}
+    if differences:
+        proofs = _proven_bytecode_differences(image_id, root, committed, running, differences)
+        if proofs.keys() != differences:
+            raise ReceiptRefused("Running app files differ from the committed image")
     entries = {str(entry): identity for entry, identity in committed.entries.items()}
     digest = hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
-    evidence = [
-        {
-            "path": str(path),
-            "committed_sha256": committed.entries[path][4],
-            "running_sha256": running.entries[path][4],
-            "proof": {"loader": "SourceFileLoader", "committed": proofs[path][0], "running": proofs[path][1]},
-        }
-        for path in proofs
-    ]
+    evidence = []
+    for path, (before, after) in proofs.items():
+        proof = {"committed": before, "running": after}
+        if path.name != "__pycache__":
+            proof["loader"] = "SourceFileLoader"
+        evidence.append(
+            {
+                "path": str(path),
+                "committed_sha256": committed.entries[path][4] if path in committed.entries else None,
+                "running_sha256": running.entries[path][4],
+                "proof": proof,
+            }
+        )
     return digest, evidence
 
 
@@ -369,6 +427,7 @@ def verify_app_content(
     image_id,
     *,
     bytecode_evidence=None,
+    manifest_dir=None,
     copy_timeout=DEFAULT_APP_COPY_TIMEOUT_SECONDS,
 ):
     if type(copy_timeout) is not int or not 1 <= copy_timeout <= MAX_APP_COPY_TIMEOUT_SECONDS:
@@ -380,7 +439,6 @@ def verify_app_content(
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
         raise ReceiptRefused("Expected an immutable image ID for the committed app tree")
 
-    reference = "guarded-app-proof-" + uuid.uuid4().hex
     try:
         tmpfs = docker_inspect(
             ["container", "inspect", "--format", "{{json .HostConfig.Tmpfs}}", container_id]
@@ -402,50 +460,74 @@ def verify_app_content(
             timeout=30,
             check=True,
         )
-        created = None
-        try:
-            created = subprocess.run(
-                [
-                    "docker",
-                    "create",
-                    "--name",
-                    reference,
-                    "--label",
-                    f"com.frappe.agent.inplace-proof.for={container_id}",
-                    "--network",
-                    "none",
-                    "--pull",
-                    "never",
-                    "--entrypoint",
-                    "/bin/false",
-                    image_id,
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=60,
-                check=True,
-            ).stdout.strip()
-            if not re.fullmatch(r"[a-f0-9]{64}", created):
-                raise ReceiptRefused("Could not identify the app image inspection container")
-            _reject_app_mounts(
-                path, docker_inspect(["container", "inspect", "--format", "{{json .Mounts}}", created])
-            )
-            with _app_tree(created, path, copy_timeout) as committed, _app_tree(
+        started = time.monotonic()
+        manifest_dir = private_cache_dir(manifest_dir, mounts)
+        cached = load_manifest(manifest_dir, image_id, path)
+        logger = logging.getLogger(__name__)
+        logger.info("Guarded app verification starting, cached reference=%s", cached is not None)
+        if cached is None:
+            with _reference_tree(container_id, path, image_id, copy_timeout) as committed, _app_tree(
                 container_id, path, copy_timeout
             ) as running:
                 digest, evidence = _app_content_evidence(image_id, path, committed, running)
-        finally:
-            subprocess.run(
-                ["docker", "rm", "-v", reference],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=60,
-                # A failed create may never have materialized the container.
-                check=bool(created),
-            )
+                if manifest_dir and not save_manifest(manifest_dir, image_id, path, committed):
+                    logger.warning("Could not save the guarded reference manifest")
+        else:
+            with _app_tree(container_id, path, copy_timeout) as running:
+                digest, evidence = _app_content_evidence(image_id, path, cached, running)
     except (OSError, subprocess.SubprocessError, tarfile.TarError) as error:
         raise ReceiptRefused("Could not compare running app files with the committed image") from error
+    logger.info(
+        "Guarded app verification finished in %.2fs, live entries=%d, bytecode differences=%d",
+        time.monotonic() - started,
+        len(running.entries),
+        len(evidence),
+    )
     if bytecode_evidence is not None:
         bytecode_evidence.extend(evidence)
     return digest
+
+
+@contextmanager
+def _reference_tree(container_id, path, image_id, copy_timeout):
+    reference = "guarded-app-proof-" + uuid.uuid4().hex
+    created = None
+    try:
+        created = subprocess.run(
+            [
+                "docker",
+                "create",
+                "--name",
+                reference,
+                "--label",
+                f"com.frappe.agent.inplace-proof.for={container_id}",
+                "--network",
+                "none",
+                "--pull",
+                "never",
+                "--entrypoint",
+                "/bin/false",
+                image_id,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout.strip()
+        if not re.fullmatch(r"[a-f0-9]{64}", created):
+            raise ReceiptRefused("Could not identify the app image inspection container")
+        _reject_app_mounts(
+            path, docker_inspect(["container", "inspect", "--format", "{{json .Mounts}}", created])
+        )
+        with _app_tree(created, path, copy_timeout) as committed:
+            yield committed
+    finally:
+        subprocess.run(
+            ["docker", "rm", "-v", reference],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            # A failed create may never have materialized the container.
+            check=bool(created),
+        )

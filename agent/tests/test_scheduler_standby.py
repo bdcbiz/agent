@@ -5,7 +5,6 @@ import unittest
 
 from jinja2 import Environment, FileSystemLoader
 
-
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 STANDBY_COMMAND = '/bin/sh -c "flock config/scheduler_process true && exec bench schedule"'
 
